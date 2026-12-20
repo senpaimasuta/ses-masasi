@@ -12,8 +12,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64
-      - name: Ses çekirdeği testleri
-        run: g++ -O2 -std=c++17 -Isrc testler/test_mixer.cpp -o test_mixer && ./test_mixer
+      - name: Testler
+        run: set -e; for t in testler/*.cpp; do g++ -O2 -std=c++17 -Isrc $t -o test_ses && ./test_ses; done
       - run: ./derle.sh
       - uses: actions/upload-artifact@v4
         with:

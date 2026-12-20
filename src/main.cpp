@@ -179,7 +179,7 @@ static void drawPanel(Graphics& g, int p) {
         g.FillRectangle(&bg, SX - 4, PY - 2, 616.f, PH + 4); if (!sync_.on) return; float x = SX + 34, w = 540; box(g, RectF(SX, PY, 608, PH), 8, &panel, &edge); S r = busName(sync_.ref), o = busName(sync_.b);
         text(g, L"Eşitle: " + r + L" ile " + o, RectF(x, PY + 20, w, 34), 24, cYel, 0, true); text(g, r + L"  " + deviceText(STRIPS + sync_.ref) + L"     " + o + L"  " + deviceText(STRIPS + sync_.b), RectF(x, PY + 54, w, 22), 14, cDim, 0);
         text(g, L"1.  Müziği duraklat.", RectF(x, PY + 92, w, 24), 16, cText, 0); text(g, L"2.  " + r + L" kulaklığını bir kulağına, " + o + L" kulaklığını diğerine tut.", RectF(x, PY + 118, w, 24), 16, cText, 0); text(g, L"3.  Çift tık duyuyorsan, tek tık olana kadar kaydır.", RectF(x, PY + 144, w, 24), 16, cText, 0);
-        int ms = (int)lrintf(sync_.ms); text(g, ms ? (ms > 0 ? o : r) + L"  " + std::to_wstring(std::abs(ms)) + L" ms bekletiliyor" : S(L"İkisi de beklemiyor"), RectF(x, PY + 204, w, 40), 27, cText, 1, true);
+        int ms = (int)lrintf(sync_.ms); text(g, ms ? (ms > 0 ? o : r) + L"  " + std::to_wstring(std::abs(ms)) + L" ms bekletiliyor" : S(L"Fark yok"), RectF(x, PY + 204, w, 40), 27, cText, 1, true);
         text(g, r + L" beklesin", RectF(x, PY + 258, 200, 20), 13, cDim, 0); text(g, o + L" beklesin", RectF(x + w - 200, PY + 258, 200, 20), 13, cDim, 2);
     } else if (p == PANEL_HELP) {
         float y = PY + PH; g.FillRectangle(&bg, 0.f, y, W0, H0 - y); S s; Color c = cDim; int h = drag >= 0 ? drag : hover >= 0 ? hover : keys ? focus : -1;

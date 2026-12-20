@@ -211,8 +211,14 @@ private:
         }
         for (int b = 0; b < BUSES; b++) { n.sec = L"cikis" + std::to_wstring(b + 1); BusParams& p = P.bus[b]; n.num(L"ses", p.gain, -60, 12); n.num(L"bas", p.bass, -12, 12); n.num(L"tiz", p.treble, -12, 12); n.bit(L"sessiz", p.mute); n.bit(L"mono", p.mono); }
     }
+    static void wide(const S& f) { // dosya UTF-16 olsun ki sahne adlarında her harf saklansın; 1.0'ın dosyası bir kez çevrilir
+        std::string old; if (FILE* i = _wfopen(f.c_str(), L"rb")) { char b[4096]; size_t n; while ((n = fread(b, 1, sizeof b, i)) > 0) old.append(b, n); fclose(i); if (old.compare(0, 2, "\xFF\xFE") == 0) return; }
+        S t((size_t)MultiByteToWideChar(CP_ACP, 0, old.data(), (int)old.size(), nullptr, 0), 0); MultiByteToWideChar(CP_ACP, 0, old.data(), (int)old.size(), &t[0], (int)t.size());
+        S tmp = f + L".yeni"; FILE* o = _wfopen(tmp.c_str(), L"wb"); if (!o) return; bool ok = fwrite("\xFF\xFE", 1, 2, o) == 2 && fwrite(t.data(), 2, t.size(), o) == t.size(); ok = !fclose(o) && ok;
+        if (!ok || !MoveFileExW(tmp.c_str(), f.c_str(), MOVEFILE_REPLACE_EXISTING)) DeleteFileW(tmp.c_str());
+    }
     void io(bool w) {
-        S f = file(); if (GetFileAttributesW(f.c_str()) == INVALID_FILE_ATTRIBUTES) if (FILE* o = _wfopen(f.c_str(), L"wb")) { fwrite("\xFF\xFE", 1, 2, o); fclose(o); } // UTF-16: sahne adlarında her harf saklansın
+        S f = file(); wide(f);
         mixIo(w, f); Ini n{w, f, S()};
         for (int i = 0; i < STRIPS; i++) { n.sec = L"giris" + std::to_wstring(i + 1); n.str(L"cihaz", inId[i]); }
         for (int b = 0; b < BUSES; b++) { n.sec = L"cikis" + std::to_wstring(b + 1); n.str(L"cihaz", busId[b]); n.num(L"gecikme", P.bus[b].delay, 0, 500); if (w && !busId[b].empty()) { n.sec = L"gecikme"; n.num(busId[b].c_str(), P.bus[b].delay, 0, 500); } }

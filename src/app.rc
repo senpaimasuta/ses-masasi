@@ -4,23 +4,23 @@
 1 24 "app.manifest"
 2 DIALOGEX 0, 0, 210, 74
 STYLE DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
-CAPTION L"Yeni sahne"
-FONT 10, L"Segoe UI"
+CAPTION "Yeni sahne"
+FONT 10, "Segoe UI"
 BEGIN
- LTEXT L"Sahnenin adı", -1, 10, 9, 190, 10
+ LTEXT "Sahnenin adı", -1, 10, 9, 190, 10
  EDITTEXT 100, 10, 22, 190, 14, ES_AUTOHSCROLL
- DEFPUSHBUTTON L"Kaydet", 1, 94, 50, 50, 15
- PUSHBUTTON L"Vazgeç", 2, 150, 50, 50, 15
+ DEFPUSHBUTTON "Kaydet", 1, 94, 50, 50, 15
+ PUSHBUTTON "Vazgeç", 2, 150, 50, 50, 15
 END
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION 1,1,0,0
 PRODUCTVERSION 1,1,0,0
 BEGIN
  BLOCK "StringFileInfo" BEGIN BLOCK "041F04B0" BEGIN
-  VALUE "FileDescription", L"Ses Masası"
-  VALUE "ProductName", L"Ses Masası"
-  VALUE "FileVersion", L"1.1.0"
-  VALUE "OriginalFilename", L"SesMasasi.exe"
+  VALUE "FileDescription", "Ses Masası"
+  VALUE "ProductName", "Ses Masası"
+  VALUE "FileVersion", "1.1.0"
+  VALUE "OriginalFilename", "SesMasasi.exe"
  END END
  BLOCK "VarFileInfo" BEGIN VALUE "Translation", 0x41F, 1200 END
 END
