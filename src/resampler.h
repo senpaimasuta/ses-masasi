@@ -30,7 +30,7 @@ class Reader {
     std::vector<float> tab;
     double srcRate, dstRate, pos = 0, avgLag = 0;
     bool playing = false, started = false; // started: pos gecerli (kopma sonrasi geri sarmamak icin)
-    double baseMs = 40, floorMs = 40, cleanSec = 0, holdSec = 20, lastDelay = 0; bool eased = false; // takılma payı: artar, ses temiz kalınca yavaşça iner
+    double baseMs = 40, floorMs = 40, cleanSec = 0, holdSec = 20, lastDelay = 0; bool eased = false; double settle = 0, lagSum = 0, lagCount = 0; // takılma payı: artar, ses temiz kalınca yavaşça iner
     std::vector<float> tmp; float wrap[512];
     static double i0(double x) { double s = 1, t = 1; for (int k = 1; k < 40; k++) { t *= (x / (2 * k)) * (x / (2 * k)); s += t; } return s; }
     void build() {
@@ -89,7 +89,7 @@ public:
             if ((double)w < target + half) { memset(out, 0, sizeof(float) * 2 * n); return; }
             double np = wEst - target;
             if (el > 0.06 || (started && np < pos)) { memset(out, 0, sizeof(float) * 2 * n); return; } // kaynak durmus ya da tampon henuz dolmadi
-            pos = np; avgLag = target; playing = started = true; corr = 0;
+            pos = np; avgLag = target; playing = started = true; corr = 0; settle = 2; lagSum = lagCount = 0;
             if (pos + n * ratio + half + 2 > (double)w) { playing = false; memset(out, 0, sizeof(float) * 2 * n); return; }
             render(R, pos, ratio, out, n);
             int f = std::min(n, 240); for (int i = 0; i < f; i++) { out[i * 2] *= (float)i / f; out[i * 2 + 1] *= (float)i / f; }
@@ -97,7 +97,7 @@ public:
         }
         if (std::fabs(shift) > 0.5) { // kullanıcı gecikmeyi değiştirdi: saat düzeltmesini bekleme, yumuşak geçişle hemen kay
             double np = pos - shift;
-            if (np > half && wEst - np < Ring::CAP - 8192 && std::max(np, pos) + n * ratio + half + 2 <= (double)w) { crossTo(R, np, ratio, out, n); avgLag += shift; return; }
+            if (np > half && wEst - np < Ring::CAP - 8192 && std::max(np, pos) + n * ratio + half + 2 <= (double)w) { crossTo(R, np, ratio, out, n); avgLag += shift; lagSum = lagCount = 0; if (settle > 0) settle = 2; return; }
         }
         double lag = wEst - pos;
         if (lag > target + 0.06 * srcRate || lag < target - 0.025 * srcRate) {
@@ -107,6 +107,11 @@ public:
                 avgLag = target; corr = 0; jumps++; return;
             }
             if (lag >= Ring::CAP - 8192) { playing = false; memset(out, 0, sizeof(float) * 2 * n); return; }
+        }
+        if (settle > 0) { // ilk konum tek bir ana bakılarak seçildi: 2 sn ortalamasıyla bir kez düzelt, çıkışlar birbirine otursun
+            lagSum += lag - target; lagCount++; settle -= n / dstRate;
+            if (settle <= 0) { double off = lagSum / lagCount, np = pos + off; if (std::fabs(off) > srcRate * 0.0003 && np > half && std::max(np, pos) + n * ratio + half + 2 <= (double)w) { crossTo(R, np, ratio, out, n); avgLag = target; corr = 0; return; } }
+            avgLag = target; corr = 0; if (pos + n * ratio + half + 2 <= (double)w) { render(R, pos, ratio, out, n); return; }
         }
         avgLag += (lag - avgLag) * std::min(1.0, n / dstRate / 1.0);
         corr = std::max(-0.002, std::min(0.002, (avgLag - target) / srcRate * 0.08));

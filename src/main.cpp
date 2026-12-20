@@ -8,9 +8,10 @@
 #include <shellapi.h>
 using namespace Gdiplus;
 
-static const wchar_t *APP = L"Ses Masası", *VERSION = L"1.0.0", *CLS = L"SesMasasiPencere";
+static const wchar_t *APP = L"Ses Masası", *VERSION = L"1.1.0", *CLS = L"SesMasasiPencere";
 enum { WM_DEVICES = WM_APP + 1, WM_TRAY, T_METER = 1, T_DEVICES, HK_MIC = 1 };
-enum { ID_SHOW = 1, ID_POWER, ID_MIC, ID_REC, ID_EXIT, ID_AUTORUN, ID_TRAY, ID_HOTKEY, ID_FOLDER, ID_SOUND, ID_RESET, ID_CABLE, ID_DEV = 1000 };
+enum { ID_SHOW = 1, ID_POWER, ID_MIC, ID_REC, ID_EXIT, ID_AUTORUN, ID_TRAY, ID_HOTKEY, ID_FOLDER, ID_SOUND, ID_RESET, ID_CABLE,
+       ID_FULL, ID_SCENE, ID_SYNC, ID_SYNC_NEXT, ID_SYNC_CANCEL, ID_SYNC_STEP, ID_DEV = 1000, ID_SCENES = 2000, ID_SCENES_DEL = 3000, ID_SCENE_SAVE = 4000, ID_SCENE_NEW }; // ID_SYNC_STEP: adım Control::def içinde
 
 // ---- Ölçüler ve renkler
 const float W0 = 1128, H0 = 716, TOP = 58, PY = 100, PH = 566, SW = 196, BW = 110, SX = 18, BX = 646, FY = 300, FH = 244;
@@ -18,19 +19,25 @@ static float stripX(int i) { return SX + i * (SW + 10); }
 static float busX(int b) { return BX + b * (BW + 8); }
 static const Color cBg(255, 12, 12, 12), cPanel(255, 25, 25, 24), cWell(255, 10, 10, 10), cEdge(255, 52, 51, 47), cText(255, 244, 242, 234), cDim(255, 158, 155, 144), cOff(255, 92, 90, 84), cYel(255, 255, 200, 0), cInk(255, 18, 16, 8), cRed(255, 240, 62, 44);
 
-enum Kind { Knob, Fader, Toggle, Pick, Button };
+enum Kind { Knob, Fader, Toggle, Pick, Button, Slider };
 struct Control {
     Kind kind; int panel; RectF r; const wchar_t *label, *help; std::atomic<float>* v; float lo, hi, def; const wchar_t* unit; std::atomic<bool>* b; int id; // id: yol numarası ya da düğme komutu
 };
-enum { PANEL_TOP = STRIPS + BUSES, PANEL_HELP, PANELS };
+enum { PANEL_TOP = STRIPS + BUSES, PANEL_HELP, PANEL_SYNC, PANELS };
 static App* A; static HWND W; static std::vector<Control> C; static unsigned dirty = ~0u;
-static int hover = -1, drag = -1, focus = -1; static bool keys = false; static float dragPos, dragY; static S notice; static DWORD noticeUntil = 0;
+static int hover = -1, drag = -1, focus = -1; static bool keys = false; static float dragPos, dragY, dragX; static S notice; static DWORD noticeUntil = 0;
 static float sc = 1, ox = 0, oy = 0; static HDC layer[2]; static HBITMAP bmp[2]; static int lw = 0, lh = 0;
 static struct Meter { float l = -60, r = -60, hold = -60; int wait = 0; } meter[STRIPS + BUSES];
 static bool isBus(const Control& c) { return c.panel >= STRIPS && c.panel < PANEL_TOP; }
 static int busOf(const Control& c) { return c.panel - STRIPS; }
 static void touch(int panel) { dirty |= 1u << panel; }
 static void say(const S& s, int ms = 6000) { notice = s; noticeUntil = GetTickCount() + ms; touch(PANEL_HELP); }
+
+// Eşitleme: iki çıkışa aynı anda "tık" gider, kaydırıcı hangisi erkense onu bekletir
+static struct Sync { bool on = false; int ref = 0, b = 1; float rel[BUSES] = {}, old[BUSES] = {}; bool live[BUSES] = {}; std::atomic<float> ms{0}; DWORD startAt = 0; } sync_;
+static int nextBus(int after) { for (int b = after + 1; b < BUSES; b++) if (sync_.live[b]) return b; return -1; }
+static bool visible(const Control& c) { return c.panel == PANEL_SYNC ? sync_.on : c.panel >= STRIPS || !sync_.on; }
+static void command(int id);
 
 static float taper(float db) { return db <= -60 ? 0.f : std::pow((std::min(db, 12.f) + 60) / 72, 1.5f); }
 static float untaper(float p) { return p <= 0.002f ? -60.f : 72 * std::pow(p, 1 / 1.5f) - 60; }
@@ -63,12 +70,20 @@ static void build() {
         val(add(Fader, n, x + 56, FY + PY - 56, 44, FH, L"Ses", L"Çıkışın ses düzeyi. Çift tık 0 dB yapar, Shift ile ince ayar."), p.gain, -60, 12, L"dB");
         float by = PY + PH - 42; add(Toggle, n, x + 8, by, 45, 30, L"Mono", L"Bu çıkışta sol ve sağı birleştirir.").b = &p.mono; Control& m = add(Toggle, n, x + 57, by, 45, 30, L"Sustur", L"Bu çıkışı susturur."); m.b = &p.mute; m.id = -1;
     }
+    add(Button, PANEL_TOP, W0 - 810, 12, 180, 34, L"Sahne", L"Bütün düğme, fader ve yolları tek tıkla değiştirir. Kendi düzenini de kaydedebilirsin.").id = ID_SCENE;
+    add(Button, PANEL_TOP, W0 - 622, 12, 150, 34, L"Tam denetim", L"Açıkken A1 dahil bütün çıkışlar mikserden geçer. Kapatınca Windows'un ana çıkışı eski haline döner.").id = ID_FULL;
+    add(Button, PANEL_TOP, W0 - 464, 12, 84, 34, L"Eşitle", L"Kulaklıkların aynı anda çalmasını kulağınla ayarlarsın.").id = ID_SYNC;
     add(Button, PANEL_TOP, W0 - 372, 12, 124, 34, L"Kayıt", L"Kayıt yolu açık kanalları Müzik > Ses Masası klasörüne WAV olarak kaydeder.").id = ID_REC;
     add(Button, PANEL_TOP, W0 - 240, 12, 116, 34, L"Motor", L"Mikserin tamamını açar ya da kapatır. Kapalıyken yalnızca Windows'un ana çıkışı çalar.").id = ID_POWER;
     add(Button, PANEL_TOP, W0 - 116, 12, 98, 34, L"Ayarlar", L"Windows ile başlatma, tepsi, kısayol, kayıt klasörü.").id = 0;
+    val(add(Slider, PANEL_SYNC, SX + 34, PY + 282, 540, 44, L"", L"Çift tık duyuyorsan kaydır. Shift ince ayar yapar, fare tekeri 1 ms oynatır."), sync_.ms, -400, 400, L"ms");
+    const wchar_t* sl[4] = {L"-10", L"-1", L"+1", L"+10"}; for (int k = 0; k < 4; k++) { Control& c = add(Button, PANEL_SYNC, SX + 154 + k * 76.f, PY + 364, 68, 34, sl[k], L"Kaydırıcıyı bu kadar milisaniye oynatır."); c.id = ID_SYNC_STEP; c.def = (float)_wtoi(sl[k]); }
+    add(Button, PANEL_SYNC, SX + 34, PY + PH - 62, 120, 36, L"Vazgeç", L"Gecikmeleri eşitlemeden önceki haline döndürür.").id = ID_SYNC_CANCEL;
+    add(Button, PANEL_SYNC, SX + 414, PY + PH - 62, 160, 36, L"Bitti", L"Bu ayarı saklar. Kulaklık yeniden takılınca kendiliğinden gelir.").id = ID_SYNC_NEXT;
 }
 static bool onDirect(const Control& c) { return c.panel < STRIPS && c.kind == Toggle && c.id >= 1 && c.id <= BUSES && A->direct[c.id - 1]; } // Windows'un zaten çaldığı çıkışa giden yol
 static bool enabled(const Control& c) {
+    if (sync_.on && isBus(c) && c.kind != Fader) return false;
     if (onDirect(c)) return false;
     if (isBus(c) && A->direct[busOf(c)]) return c.kind == Pick || c.kind == Fader || c.id == -1;
     return true;
@@ -81,7 +96,7 @@ static void setPos(const Control& c, float p) {
     p = std::max(0.f, std::min(1.f, p));
     if (c.kind == Fader && isBus(c) && A->direct[busOf(c)]) { if (auto* e = A->vol[busOf(c)].p) e->SetMasterVolumeLevelScalar(p, nullptr); }
     else if (c.kind == Fader) { float d = untaper(p); *c.v = std::fabs(d) < .4f ? 0.f : d; }
-    else { float v = c.lo + p * (c.hi - c.lo); if (c.lo < 0 && std::fabs(v) < (c.hi - c.lo) * .012f) v = 0; *c.v = v; }
+    else { float v = c.lo + p * (c.hi - c.lo); if (c.kind == Slider) v = std::round(v); else if (c.lo < 0 && std::fabs(v) < (c.hi - c.lo) * .012f) v = 0; *c.v = v; }
     touch(c.panel);
 }
 static bool isOn(const Control& c) {
@@ -120,6 +135,13 @@ static void drawKnob(Graphics& g, const Control& c, bool hot, bool en) {
     float w = (135 + 270 * p) * 0.0174533f; Pen tip(en ? cText : cOff, 2.6f); tip.SetStartCap(LineCapRound); tip.SetEndCap(LineCapRound); g.DrawLine(&tip, cx + cosf(w) * 6, cy + sinf(w) * 6, cx + cosf(w) * 12.5f, cy + sinf(w) * 12.5f);
     text(g, hot && en ? valueText(c) : S(c.label), RectF(c.r.X - 2, c.r.Y + 47, c.r.Width + 4, 17), 12.5f, !en ? cOff : hot ? cYel : cDim);
 }
+static void drawSlider(Graphics& g, const Control& c, bool hot) {
+    float x = c.r.X + 12, w = c.r.Width - 24, y = c.r.Y + c.r.Height / 2, p = getPos(c); SolidBrush well(cWell), yel(cYel); Pen edge(cEdge, 1), zero(cYel, 1.5f);
+    for (int k = 0; k <= 8; k++) g.DrawLine(k == 4 ? &zero : &edge, x + w * k / 8, y - (k == 4 ? 19 : 11), x + w * k / 8, y + (k == 4 ? 19 : 11));
+    box(g, RectF(x - 4, y - 3, w + 8, 6), 3, &well, &edge); RectF k(x + w * p - 12, y - 19, 24, 38);
+    LinearGradientBrush b(PointF(0, k.Y), PointF(0, k.GetBottom()), hot ? Color(255, 255, 214, 60) : Color(255, 255, 204, 20), Color(255, 214, 160, 0)); box(g, k, 4, &b); Pen mid(cInk, 2.5f); g.DrawLine(&mid, k.X + 12, k.Y + 6, k.X + 12, k.GetBottom() - 6);
+}
+static S busName(int b) { return L"A" + std::to_wstring(b + 1); }
 static RectF capRect(const Control& c) { float h = 24, y = c.r.Y + (c.r.Height - h) * (1 - getPos(c)); return RectF(c.r.X + 3, y, c.r.Width - 6, h); }
 static void drawFader(Graphics& g, const Control& c, bool hot) {
     float x = c.r.X + c.r.Width / 2, t = c.r.Y + 12, h = c.r.Height - 24; SolidBrush well(cWell); Pen edge(cEdge, 1), tick(cEdge, 1), zero(cYel, 1.5f);
@@ -145,19 +167,26 @@ static S errorText(HRESULT h) {
 static S statusText(int panel, Color& c) {
     c = cDim; if (!A->power) return L"Motor kapalı"; bool bus = panel >= STRIPS; Node& n = bus ? (Node&)A->out[panel - STRIPS] : A->in[panel];
     if (bus && A->direct[panel - STRIPS]) { c = cYel; return L"Windows çalıyor"; }
-    switch (n.state.load()) { case State::Live: c = cYel; return bus ? L"Çalıyor" : L"Açık"; case State::Opening: return L"Bağlanıyor"; case State::Failed: c = cRed; return errorText(n.error); default: return L""; }
+    switch (n.state.load()) { case State::Live: c = cYel; if (panel == PC && A->guard.active() && A->systemPercent < 100) return A->systemPercent ? L"Windows sesi %" + std::to_wstring(A->systemPercent) : L"Windows'ta sessiz"; return bus ? L"Çalıyor" : L"Açık"; case State::Opening: return L"Bağlanıyor"; case State::Failed: c = cRed; return errorText(n.error); default: return L""; }
 }
 static void drawPanel(Graphics& g, int p) {
+    if (p < STRIPS && sync_.on) return;
     SolidBrush bg(cBg), panel(cPanel), yel(cYel), well(cWell), top(Color(255, 38, 37, 35)); Pen edge(cEdge, 1);
     if (p == PANEL_TOP) {
         g.FillRectangle(&yel, 0.f, 0.f, W0, TOP); g.FillRectangle(&bg, 0.f, TOP, W0, PY - TOP);
         text(g, L"SES MASASI", RectF(SX + 2, 0, 320, TOP), 25, cInk, 0, true); text(g, L"Girişler", RectF(SX + 2, TOP + 8, 300, PY - TOP - 10), 15, cDim, 0); text(g, L"Çıkışlar", RectF(BX + 2, TOP + 8, 300, PY - TOP - 10), 15, cDim, 0);
+    } else if (p == PANEL_SYNC) {
+        g.FillRectangle(&bg, SX - 4, PY - 2, 616.f, PH + 4); if (!sync_.on) return; float x = SX + 34, w = 540; box(g, RectF(SX, PY, 608, PH), 8, &panel, &edge); S r = busName(sync_.ref), o = busName(sync_.b);
+        text(g, L"Eşitle: " + r + L" ile " + o, RectF(x, PY + 20, w, 34), 24, cYel, 0, true); text(g, r + L"  " + deviceText(STRIPS + sync_.ref) + L"     " + o + L"  " + deviceText(STRIPS + sync_.b), RectF(x, PY + 54, w, 22), 14, cDim, 0);
+        text(g, L"1.  Müziği duraklat.", RectF(x, PY + 92, w, 24), 16, cText, 0); text(g, L"2.  " + r + L" kulaklığını bir kulağına, " + o + L" kulaklığını diğerine tut.", RectF(x, PY + 118, w, 24), 16, cText, 0); text(g, L"3.  Çift tık duyuyorsan, tek tık olana kadar kaydır.", RectF(x, PY + 144, w, 24), 16, cText, 0);
+        int ms = (int)lrintf(sync_.ms); text(g, ms ? (ms > 0 ? o : r) + L"  " + std::to_wstring(std::abs(ms)) + L" ms bekletiliyor" : S(L"İkisi de beklemiyor"), RectF(x, PY + 204, w, 40), 27, cText, 1, true);
+        text(g, r + L" beklesin", RectF(x, PY + 258, 200, 20), 13, cDim, 0); text(g, o + L" beklesin", RectF(x + w - 200, PY + 258, 200, 20), 13, cDim, 2);
     } else if (p == PANEL_HELP) {
         float y = PY + PH; g.FillRectangle(&bg, 0.f, y, W0, H0 - y); S s; Color c = cDim; int h = drag >= 0 ? drag : hover >= 0 ? hover : keys ? focus : -1;
         if (!notice.empty()) { s = notice; c = cYel; }
         else if (h >= 0) { const Control& k = C[h];
-            if (onDirect(k)) s = k.panel == PC ? L"Bu çıkış Windows'un ana çıkışı: bilgisayar sesini zaten doğrudan çalıyor." : L"Bu çıkışı Windows doğrudan çalıyor. Mikrofonu da buraya vermek için Ayarlar > Tam denetim bölümüne bak.";
-            else if (!enabled(k)) s = L"Bu çıkışı Windows doğrudan çalıyor, bu ayar ona işlemez. Ayarlar > Tam denetim bölümüne bak."; else if (isBus(k) && k.kind == Fader && A->direct[busOf(k)]) s = L"Bu çıkışın Windows ses düzeyi."; else s = k.help;
+            if (onDirect(k)) s = k.panel == PC ? L"Bu çıkış Windows'un ana çıkışı: bilgisayar sesini zaten doğrudan çalıyor." : L"Bu çıkışı Windows doğrudan çalıyor. Mikrofonu da buraya vermek için Tam denetim'i aç.";
+            else if (!enabled(k)) s = L"Bu çıkışı Windows doğrudan çalıyor, bu ayar ona işlemez. Üstteki Tam denetim'i açarsan işler."; else if (isBus(k) && k.kind == Fader && A->direct[busOf(k)]) s = L"Bu çıkışın Windows ses düzeyi."; else s = k.help;
             if (k.kind == Pick) { S d = deviceText(k.panel); if (d != L"Seç" && d != L"Giriş seç") s = d + L".  " + s; } }
         else s = L"Bir düğmenin üstüne gel, ne işe yaradığı burada yazar.";
         text(g, s, RectF(SX + 2, y + 6, W0 - 2 * SX - 4, H0 - y - 10), 14, c, 0);
@@ -167,13 +196,14 @@ static void drawPanel(Graphics& g, int p) {
         Color c; S s = statusText(p, c); text(g, s, RectF(x + 6, PY + 72, w - 12, 17), 11.5f, c); g.DrawLine(&edge, x + 12, PY + 234, x + w - 12, PY + 234);
         for (auto& k : C) if (k.panel == p && k.kind == Fader) text(g, valueText(k), RectF(x + 6, k.r.GetBottom() + 5, bus ? w - 12 : 112.f, 18), 13, cText);
     }
-    for (int i = 0; i < (int)C.size(); i++) { const Control& c = C[i]; if (c.panel != p) continue; bool hot = i == hover || i == drag || (keys && i == focus), en = enabled(c);
-        if (c.kind == Knob) drawKnob(g, c, hot, en); else if (c.kind == Fader) drawFader(g, c, hot); else if (c.kind == Toggle) drawToggle(g, c, hot, en);
+    for (int i = 0; i < (int)C.size(); i++) { const Control& c = C[i]; if (c.panel != p || !visible(c)) continue; bool hot = i == hover || i == drag || (keys && i == focus), en = enabled(c);
+        if (c.kind == Knob) drawKnob(g, c, hot, en); else if (c.kind == Slider) drawSlider(g, c, hot); else if (c.kind == Fader) drawFader(g, c, hot); else if (c.kind == Toggle) drawToggle(g, c, hot, en);
         else if (c.kind == Pick) { box(g, c.r, 5, hot ? &top : &well, &edge); bool none = (p < STRIPS ? A->inId[p] : A->busId[p - STRIPS]).empty() && p != PC; text(g, deviceText(p), RectF(c.r.X + 8, c.r.Y, c.r.Width - 24, c.r.Height), 12.5f, none ? cYel : cText, 0); PointF t[3] = {{c.r.GetRight() - 14, c.r.Y + 13}, {c.r.GetRight() - 6, c.r.Y + 13}, {c.r.GetRight() - 10, c.r.Y + 18}}; SolidBrush a(cDim); g.FillPolygon(&a, t, 3); }
-        else { bool rec = c.id == ID_REC && A->rec.on, pow = c.id == ID_POWER && A->power; SolidBrush ink(hot ? Color(255, 56, 50, 24) : cInk), red(cRed); box(g, c.r, 6, rec ? &red : &ink); S l = c.label;
+        else { bool rec = c.id == ID_REC && A->rec.on, pow = c.id == ID_POWER && A->power; SolidBrush ink(hot ? Color(255, 56, 50, 24) : cInk), red(cRed); box(g, c.r, 6, rec ? &red : &ink, p == PANEL_SYNC ? &edge : nullptr); S l = c.label;
+            bool full = c.id == ID_FULL && A->guard.active(); if (c.id == ID_SCENE) l = A->scene.empty() ? S(L"Sahne seç") : L"Sahne: " + A->scene; if (c.id == ID_SYNC_NEXT && nextBus(sync_.b) >= 0) l = L"Sonraki: " + busName(nextBus(sync_.b));
             if (c.id == ID_POWER) l = A->power ? L"Motor açık" : L"Motor kapalı"; if (rec) { uint64_t t = A->rec.frames / 48000; wchar_t b[32]; swprintf(b, 32, L"Durdur %02d:%02d", (int)(t / 60), (int)(t % 60)); l = b; }
-            bool led = c.id == ID_REC || c.id == ID_POWER; if (led && !rec) { SolidBrush d(c.id == ID_REC ? cRed : pow ? cYel : cOff); g.FillEllipse(&d, c.r.X + 12, c.r.Y + 12, 10.f, 10.f); }
-            text(g, l, led && !rec ? RectF(c.r.X + 20, c.r.Y, c.r.Width - 22, c.r.Height) : c.r, 14.5f, rec ? Color(255, 255, 255, 255) : cYel, 1, true); }
+            bool led = c.id == ID_REC || c.id == ID_POWER || c.id == ID_FULL; if (led && !rec) { SolidBrush d(c.id == ID_REC ? cRed : pow || full ? cYel : cOff); g.FillEllipse(&d, c.r.X + 12, c.r.Y + 12, 10.f, 10.f); }
+            text(g, l, led && !rec ? RectF(c.r.X + 20, c.r.Y, c.r.Width - 22, c.r.Height) : RectF(c.r.X + 8, c.r.Y, c.r.Width - 16, c.r.Height), 14.5f, rec ? Color(255, 255, 255, 255) : cYel, 1, true); }
         if (keys && i == focus) { Pen f(p == PANEL_TOP ? cText : cText, 1.5f); box(g, RectF(c.r.X - 2, c.r.Y - 2, c.r.Width + 4, c.r.Height + 4), 6, nullptr, &f); }
     }
 }
@@ -194,10 +224,10 @@ static void paint(HDC dc) {
         lw = r.right; lh = r.bottom; for (int i = 0; i < 2; i++) { if (!layer[i]) layer[i] = CreateCompatibleDC(dc); HBITMAP b = CreateCompatibleBitmap(dc, lw, lh); SelectObject(layer[i], b); if (bmp[i]) DeleteObject(bmp[i]); bmp[i] = b; }
         sc = std::min(lw / W0, lh / H0); ox = (lw - W0 * sc) / 2; oy = (lh - H0 * sc) / 2; Graphics g(layer[0]); g.Clear(cBg); SolidBrush y(cYel); if (ox > 0) g.FillRectangle(&y, 0.f, oy, (REAL)lw, TOP * sc); dirty = ~0u;
     }
-    if (dirty) { Graphics g(layer[0]); xform(g); unsigned d = dirty; dirty = 0; if (d >> PANEL_TOP & 1) drawPanel(g, PANEL_TOP); for (int p = 0; p < PANELS; p++) if (p != PANEL_TOP && d >> p & 1) drawPanel(g, p); }
-    BitBlt(layer[1], 0, 0, lw, lh, layer[0], 0, 0, SRCCOPY); for (int p = 0; p < STRIPS + BUSES; p++) drawMeter(layer[1], p); BitBlt(dc, 0, 0, lw, lh, layer[1], 0, 0, SRCCOPY);
+    if (dirty) { Graphics g(layer[0]); xform(g); unsigned d = dirty; dirty = 0; if (d >> PANEL_TOP & 1) drawPanel(g, PANEL_TOP); if (d >> PANEL_SYNC & 1) drawPanel(g, PANEL_SYNC); for (int p = 0; p < PANEL_SYNC; p++) if (p != PANEL_TOP && d >> p & 1) drawPanel(g, p); }
+    BitBlt(layer[1], 0, 0, lw, lh, layer[0], 0, 0, SRCCOPY); for (int p = sync_.on ? STRIPS : 0; p < STRIPS + BUSES; p++) drawMeter(layer[1], p); BitBlt(dc, 0, 0, lw, lh, layer[1], 0, 0, SRCCOPY);
 }
-static void paintMeters(HDC dc) { for (int p = 0; p < STRIPS + BUSES; p++) if (view(p) != shown[p]) { RECT r = meterRect(p); drawMeter(layer[1], p); BitBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, layer[1], r.left, r.top, SRCCOPY); } }
+static void paintMeters(HDC dc) { for (int p = sync_.on ? STRIPS : 0; p < STRIPS + BUSES; p++) if (view(p) != shown[p]) { RECT r = meterRect(p); drawMeter(layer[1], p); BitBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, layer[1], r.left, r.top, SRCCOPY); } }
 
 // ---- Komutlar
 static void refresh() { A->apply(); dirty = ~0u; }
@@ -212,10 +242,63 @@ static void tray(DWORD what, const wchar_t* info = nullptr) {
 }
 static void show() { ShowWindow(W, IsIconic(W) ? SW_RESTORE : SW_SHOW); SetForegroundWindow(W); }
 static void setHotkey() { UnregisterHotKey(W, HK_MIC); if (A->hotkey && !RegisterHotKey(W, HK_MIC, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'M')) { A->hotkey = false; say(L"Ctrl+Alt+M başka bir program tarafından kullanılıyor."); } }
+// ---- Eşitleme
+static void syncEnd(bool keep) {
+    sync_.startAt = 0; if (!sync_.on) return; sync_.on = false; A->P.syncMask = -1; A->in[PC].click = false;
+    if (!keep) for (int b = 0; b < BUSES; b++) A->P.bus[b].delay = sync_.old[b];
+    A->save(); dirty = ~0u; hover = focus = -1; keys = false;
+}
+static void syncApply() { // kaydırıcıyı gecikmelere çevirir
+    sync_.rel[sync_.b] = sync_.ms; float d[BUSES]; for (int b = 0; b < BUSES; b++) d[b] = A->P.bus[b].delay; alignDelays(sync_.rel, sync_.live, d); for (int b = 0; b < BUSES; b++) A->P.bus[b].delay = d[b];
+}
+static void syncPair(int b) { sync_.b = b; sync_.ms = std::max(-400.f, std::min(400.f, std::round(sync_.rel[b]))); A->P.syncMask = 1 << sync_.ref | 1 << b; dirty = ~0u; }
+static void syncStart() {
+    int n = 0, first = -1; for (int b = 0; b < BUSES; b++) { sync_.live[b] = A->out[b].state == State::Live; if (sync_.live[b]) { n++; if (first < 0) first = b; } }
+    sync_.startAt = 0; if (n < 2 || A->in[PC].state != State::Live) { say(L"Eşitlemek için en az iki çıkış çalıyor olmalı."); return; }
+    sync_.ref = first; for (int b = 0; b < BUSES; b++) { sync_.old[b] = A->P.bus[b].delay; sync_.rel[b] = sync_.old[b] - A->P.bus[first].delay; }
+    sync_.on = true; A->in[PC].click = true; hover = -1; syncPair(nextBus(first));
+}
+static void fullOff(const wchar_t* why = nullptr) { A->full = false; bool ok = A->leaveFull(); A->save(); say(!ok ? L"Eski çıkış bulunamadı. Kulaklığını takınca kendiliğinden geri gelecek." : why ? why : L"Tam denetim kapandı, Windows'un ana çıkışı eski haline döndü.", 9000); dirty = ~0u; }
+static bool fullOn() {
+    switch (A->enterFull()) {
+    case App::Done: A->full = true; A->save(); dirty = ~0u; say(L"Tam denetim açık: bütün çıkışlar mikserden geçiyor."); return true;
+    case App::NoVirtual: command(ID_CABLE); break;
+    case App::VoicemeeterOpen: say(L"Voicemeeter açıkken ses iki kez çalar. Önce Voicemeeter'ı kapat, sonra yeniden dene.", 10000); break;
+    case App::Refused: say(L"Windows ana çıkışı değiştirmeye izin vermedi. Hiçbir ayarın değişmedi.", 10000); break;
+    } return false;
+}
+
+// ---- Sahneler
+static INT_PTR CALLBACK nameProc(HWND d, UINT m, WPARAM a, LPARAM l) {
+    static S* out; static HBRUSH back = CreateSolidBrush(RGB(25, 25, 24)), field = CreateSolidBrush(RGB(10, 10, 10));
+    switch (m) {
+    case WM_INITDIALOG: { out = (S*)l; BOOL dk = TRUE; DwmSetWindowAttribute(d, 20, &dk, sizeof dk); SendDlgItemMessageW(d, 100, EM_SETLIMITTEXT, 24, 0); return TRUE; }
+    case WM_CTLCOLORDLG: return (INT_PTR)back;
+    case WM_CTLCOLORSTATIC: SetTextColor((HDC)a, RGB(244, 242, 234)); SetBkColor((HDC)a, RGB(25, 25, 24)); return (INT_PTR)back;
+    case WM_CTLCOLOREDIT: SetTextColor((HDC)a, RGB(255, 200, 0)); SetBkColor((HDC)a, RGB(10, 10, 10)); return (INT_PTR)field;
+    case WM_COMMAND:
+        if (LOWORD(a) == IDOK) { wchar_t b[64] = L""; GetDlgItemTextW(d, 100, b, 64); *out = cleanName(b); if (out->empty()) { MessageBeep(MB_ICONWARNING); SetFocus(GetDlgItem(d, 100)); return TRUE; } EndDialog(d, 1); return TRUE; }
+        if (LOWORD(a) == IDCANCEL) { EndDialog(d, 0); return TRUE; }
+    } return FALSE;
+}
+static S menuText(S s) { for (size_t i = 0; (i = s.find(L'&', i)) != S::npos; i += 2) s.insert(i, 1, L'&'); return s; }
+static void sceneMenu(const Control& c);
+
 static void command(int id) {
+    if (sync_.on && (id == ID_POWER || id == ID_REC || id == ID_FULL || id == ID_SCENE || id == ID_RESET)) syncEnd(true);
     switch (id) {
+    case ID_FULL:
+        if (A->guard.active()) fullOff(); else if (!A->power) say(L"Önce motoru aç."); else fullOn(); return;
+    case ID_SYNC: {
+        if (sync_.on) { syncEnd(true); return; } if (!A->power) { say(L"Önce motoru aç."); return; } if (A->rec.on) { say(L"Kayıt sürerken eşitleme yapılamaz."); return; }
+        bool direct = false; for (bool d : A->direct) direct |= d; if (!direct) { syncStart(); return; }
+        if (MessageBoxW(W, L"Windows'un kendi çaldığı çıkış geciktirilemediği için eşitleme Tam denetim ister.\n\nTam denetim açılsın mı?", L"Eşitle", MB_YESNO | MB_ICONQUESTION) == IDYES && fullOn()) sync_.startAt = GetTickCount() + 2500; // çıkışların açılmasını bekle
+        return; }
+    case ID_SYNC_NEXT: { int b = nextBus(sync_.b); if (b >= 0) syncPair(b); else { syncEnd(true); say(L"Eşitlendi. Bu kulaklıklar yeniden takılınca ayarları kendiliğinden gelir."); } return; }
+    case ID_SYNC_CANCEL: syncEnd(false); return;
+
     case ID_SHOW: show(); break;
-    case ID_POWER: A->power = !A->power; if (!A->power && A->rec.on) command(ID_REC); refresh(); break;
+    case ID_POWER: A->power = !A->power; if (!A->power && A->rec.on) command(ID_REC); if (!A->power) A->leaveFull(); else if (A->full) A->enterFull(); refresh(); break;
     case ID_MIC: A->P.strip[MIC].mute = !A->P.strip[MIC].mute; touch(MIC); break;
     case ID_REC:
         if (A->rec.on) { A->rec.stop(); say(L"Kaydedildi: " + A->rec.path, 10000); } else if (!A->power) say(L"Kayıt için önce motoru aç."); else if (A->record()) say(L"Kayıt başladı.", 2500); else say(L"Kayıt dosyası oluşturulamadı: " + A->rec.path, 10000);
@@ -229,7 +312,7 @@ static void command(int id) {
     case ID_RESET:
         if (MessageBoxW(W, L"Bütün düğme ve fader ayarları sıfırlansın mı? Seçtiğin cihazlar ve yollar kalır.", APP, MB_YESNO | MB_ICONQUESTION) == IDYES) { for (auto& c : C) { if (c.v) *c.v = c.def; if (c.b && c.panel < PANEL_TOP && c.id <= 0) *c.b = false; } dirty = ~0u; } break;
     case ID_CABLE:
-        if (MessageBoxW(W, L"Windows ana çıkışın sesi kendisi çaldığı için mikser o çıkışın EQ ve gecikmesini değiştiremez, mikrofonu da oraya ekleyemez.\n\nTam denetim için:\n1. Ücretsiz VB-CABLE sanal kablosunu kur (vb-audio.com) ve bilgisayarı yeniden başlat.\n2. Windows ses ayarlarında ana çıkışı \"CABLE Input\" yap.\n3. Burada A1'e kendi kulaklığını seç.\n\nArtık bütün çıkışlar mikserden geçer ve aynı anda çalar.\n\nVB-CABLE sayfası açılsın mı?", L"Tam denetim", MB_YESNO | MB_ICONINFORMATION) == IDYES) ShellExecuteW(W, L"open", L"https://vb-audio.com/Cable/", nullptr, nullptr, SW_SHOWNORMAL); break;
+        if (MessageBoxW(W, L"Tam denetim için bilgisayarda bir sanal ses kablosu gerekiyor, bulunamadı.\n\n1. Ücretsiz VB-CABLE programını kur (vb-audio.com).\n2. Bilgisayarı yeniden başlat.\n3. Tam denetim düğmesine yeniden bas, gerisini program yapar.\n\nVB-CABLE sayfası açılsın mı?", L"Tam denetim", MB_YESNO | MB_ICONINFORMATION) == IDYES) ShellExecuteW(W, L"open", L"https://vb-audio.com/Cable/", nullptr, nullptr, SW_SHOWNORMAL); break;
     }
     if (id != ID_SHOW && id != ID_SOUND && id != ID_FOLDER) A->save();
 }
@@ -237,28 +320,48 @@ static POINT below(const Control& c) { POINT p = {(LONG)(ox + c.r.X * sc), (LONG
 static void settingsMenu(const Control& c) {
     HMENU m = CreatePopupMenu(); auto item = [&](int id, const wchar_t* t, bool on = false) { AppendMenuW(m, MF_STRING | (on ? MF_CHECKED : 0), id, t); }; auto line = [&] { AppendMenuW(m, MF_SEPARATOR, 0, nullptr); };
     item(ID_AUTORUN, L"Windows ile başlat", !runKey().empty()); item(ID_TRAY, L"Kapatınca tepside çalışmaya devam et", A->trayOnClose); item(ID_HOTKEY, L"Ctrl+Alt+M mikrofonu sustursun", A->hotkey); line();
-    item(ID_FOLDER, L"Kayıt klasörünü aç"); item(ID_SOUND, L"Windows ses ayarları"); item(ID_CABLE, L"Tam denetim: A1'i de miksere bağla..."); line(); item(ID_RESET, L"Düğmeleri sıfırla..."); item(ID_EXIT, L"Çıkış"); S v = S(APP) + L" " + VERSION; line(); AppendMenuW(m, MF_STRING | MF_GRAYED, 0, v.c_str());
+    item(ID_FOLDER, L"Kayıt klasörünü aç"); item(ID_SOUND, L"Windows ses ayarları"); line(); item(ID_RESET, L"Düğmeleri sıfırla..."); item(ID_EXIT, L"Çıkış"); S v = S(APP) + L" " + VERSION; line(); AppendMenuW(m, MF_STRING | MF_GRAYED, 0, v.c_str());
     POINT p = below(c); int id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTALIGN, p.x + (int)(c.r.Width * sc), p.y, 0, W, nullptr); DestroyMenu(m); if (id) command(id);
 }
+static void sceneMenu(const Control& c) {
+    HMENU m = CreatePopupMenu(), del = CreatePopupMenu(); auto list = App::scenes();
+    for (size_t i = 0; i < list.size() && i < 900; i++) { AppendMenuW(m, MF_STRING | (list[i] == A->scene ? MF_CHECKED : 0), ID_SCENES + i, menuText(list[i]).c_str()); AppendMenuW(del, MF_STRING, ID_SCENES_DEL + i, menuText(list[i]).c_str()); }
+    if (list.empty()) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"Kayıtlı sahne yok"); AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    if (!A->scene.empty()) AppendMenuW(m, MF_STRING, ID_SCENE_SAVE, (L"Şu anki ayarları \"" + menuText(A->scene) + L"\" sahnesine yaz").c_str());
+    AppendMenuW(m, MF_STRING, ID_SCENE_NEW, L"Yeni sahne olarak kaydet..."); if (!list.empty()) AppendMenuW(m, MF_POPUP, (UINT_PTR)del, L"Sahne sil");
+    POINT p = below(c); int id = TrackPopupMenu(m, TPM_RETURNCMD, p.x, p.y, 0, W, nullptr); DestroyMenu(m); if (list.empty()) DestroyMenu(del);
+    auto ask = [](const S& q) { return MessageBoxW(W, q.c_str(), L"Sahne", MB_YESNO | MB_ICONQUESTION) == IDYES; };
+    if (id == ID_SCENE_SAVE) { A->saveScene(A->scene); say(L"Sahne güncellendi: " + A->scene); }
+    else if (id == ID_SCENE_NEW) { S n; if (DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(2), W, nameProc, (LPARAM)&n) == 1 && (std::find_if(list.begin(), list.end(), [&](const S& o) { return !lstrcmpiW(o.c_str(), n.c_str()); }) == list.end() || ask(L"\"" + n + L"\" adında bir sahne var. Üzerine yazılsın mı?"))) { A->saveScene(n); say(L"Sahne kaydedildi: " + n); } }
+    else if (id >= ID_SCENES_DEL && id < ID_SCENE_SAVE) { S n = list[id - ID_SCENES_DEL]; if (ask(L"\"" + n + L"\" sahnesi silinsin mi?")) A->deleteScene(n); }
+    else if (id >= ID_SCENES && id < ID_SCENES_DEL) A->loadScene(list[id - ID_SCENES]);
+    dirty = ~0u;
+}
 static void deviceMenu(const Control& c) {
+    if (c.panel == PC && A->guard.active()) { say(L"Tam denetim açıkken bilgisayar sesi kendiliğinden alınır. Başka cihaz seçmek için onu kapat."); return; }
     bool bus = isBus(c); S& cur = bus ? A->busId[busOf(c)] : A->inId[c.panel]; auto& list = bus || c.panel == PC ? A->outs : A->ins; HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING | (cur.empty() ? MF_CHECKED : 0), ID_DEV, c.panel == PC ? L"Otomatik (Windows ana çıkışı)" : L"Yok"); AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    for (size_t i = 0; i < list.size(); i++) { bool used = false; if (bus) for (int b = 0; b < BUSES; b++) used |= b != busOf(c) && A->busId[b] == list[i].id; S t = list[i].full(); if (list[i].id == A->defOut) t += L"  - Windows ana çıkışı"; AppendMenuW(m, MF_STRING | (list[i].id == cur ? MF_CHECKED : 0) | (used ? MF_GRAYED : 0), ID_DEV + 1 + i, t.c_str()); }
+    for (size_t i = 0; i < list.size(); i++) { bool used = false; if (bus) for (int b = 0; b < BUSES; b++) used |= b != busOf(c) && A->busId[b] == list[i].id; S t = list[i].full(); if (bus && A->guard.active() && list[i].id == A->guard.record().virt) { used = true; t += L"  - Tam denetim kullanıyor"; } else if (list[i].id == A->defOut) t += L"  - Windows ana çıkışı"; AppendMenuW(m, MF_STRING | (list[i].id == cur ? MF_CHECKED : 0) | (used ? MF_GRAYED : 0), ID_DEV + 1 + i, t.c_str()); }
     if (list.empty()) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"Bağlı cihaz bulunamadı");
     POINT p = below(c); int id = TrackPopupMenu(m, TPM_RETURNCMD, p.x, p.y, 0, W, nullptr); DestroyMenu(m);
-    if (id >= ID_DEV) { size_t k = id - ID_DEV; cur = k && k <= list.size() ? list[k - 1].id : S(); refresh(); A->save(); }
+    if (id >= ID_DEV) { size_t k = id - ID_DEV; S to = k && k <= list.size() ? list[k - 1].id : S(); if (bus) A->pickBus(busOf(c), to); else cur = to; refresh(); A->save(); }
 }
 static void press(int i) {
-    const Control c = C[i]; if (c.kind == Pick) { deviceMenu(c); return; } if (c.kind == Button) { if (c.id) command(c.id); else settingsMenu(c); return; }
+    const Control c = C[i]; if (!visible(c)) return; if (sync_.on && isBus(c)) { say(L"Önce eşitlemeyi bitir."); return; }
+    if (c.kind == Pick) { deviceMenu(c); return; } if (c.kind == Button) { if (c.id == ID_SYNC_STEP) { sync_.ms = std::max(-400.f, std::min(400.f, sync_.ms + c.def)); touch(PANEL_SYNC); return; } if (c.id == ID_SCENE) { command(ID_SCENE); sceneMenu(c); return; }
+        if (c.id) command(c.id); else settingsMenu(c); return; }
     if (!enabled(c) || c.kind != Toggle) return;
     if (c.id == -1 && isBus(c) && A->direct[busOf(c)]) { if (auto* e = A->vol[busOf(c)].p) e->SetMute(!isOn(c), nullptr); } else *c.b = !*c.b;
     touch(c.panel); A->save();
 }
-static int hit(LPARAM l) { float x = (GET_X_LPARAM(l) - ox) / sc, y = (GET_Y_LPARAM(l) - oy) / sc; for (int i = 0; i < (int)C.size(); i++) if (C[i].r.Contains(x, y)) return i; return -1; }
+static int hit(LPARAM l) { float x = (GET_X_LPARAM(l) - ox) / sc, y = (GET_Y_LPARAM(l) - oy) / sc; for (int i = 0; i < (int)C.size(); i++) if (visible(C[i]) && C[i].r.Contains(x, y)) return i; return -1; }
 static void setHover(int h) { if (h == hover) return; if (hover >= 0) touch(C[hover].panel); if (h >= 0) touch(C[h].panel); hover = h; touch(PANEL_HELP); }
-static void nudge(int i, float steps) { const Control& c = C[i]; if ((c.kind == Knob || c.kind == Fader) && enabled(c)) { setPos(c, getPos(c) + steps * .02f); A->save(); } }
+static void nudge(int i, float steps) { const Control& c = C[i]; if (c.kind == Slider && visible(c)) { *c.v = std::max(c.lo, std::min(c.hi, *c.v + (steps > 0 ? 1.f : -1.f))); touch(c.panel); return; } if ((c.kind == Knob || c.kind == Fader) && enabled(c)) { setPos(c, getPos(c) + steps * .02f); A->save(); } }
 static void tick() {
     static int n = 0; n++;
+    if (n % 3 == 0) { int old = A->systemPercent; if (A->poll()) { A->save(); syncEnd(true); say(L"Sanal aygıt sesi geçirmedi, Tam denetim kapatıldı. Çıkışın eski haline döndü.", 12000); dirty = ~0u; } if (old != A->systemPercent) touch(PC); }
+    if (sync_.on) { syncApply(); if (A->out[sync_.ref].state != State::Live || A->out[sync_.b].state != State::Live) { syncEnd(true); say(L"Kulaklıklardan biri ayrıldı, eşitleme durdu."); } }
+    else if (sync_.startAt && (int)(GetTickCount() - sync_.startAt) > 0) syncStart();
     for (int p = 0; p < STRIPS + BUSES; p++) { // göstergeler: anında yükselir, yavaşça düşer
         Meter& m = meter[p]; float l = 0, r = 0; bool bus = p >= STRIPS;
         if (bus && A->direct[p - STRIPS]) { l = meter[PC].l; r = meter[PC].r; if (!A->power) l = r = -60; m.l = l; m.r = r; m.hold = A->power ? meter[PC].hold : -60; continue; }
@@ -289,24 +392,24 @@ static LRESULT CALLBACK proc(HWND w, UINT m, WPARAM a, LPARAM l) {
     switch (m) {
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: { PAINTSTRUCT ps; paint(BeginPaint(w, &ps)); EndPaint(w, &ps); return 0; }
-    case WM_TIMER: if (a == T_METER) tick(); else { KillTimer(w, T_DEVICES); A->list(); refresh(); A->retry(); } return 0;
+    case WM_TIMER: if (a == T_METER) tick(); else { KillTimer(w, T_DEVICES); if (A->devicesChanged()) { syncEnd(true); A->save(); say(L"Windows ana çıkışını değiştirdin, Tam denetim kapandı.", 9000); } refresh(); A->retry(); } return 0;
     case WM_DEVICES: SetTimer(w, T_DEVICES, 600, nullptr); return 0;
     case WM_GETMINMAXINFO: ((MINMAXINFO*)l)->ptMinTrackSize = {760, 520}; return 0;
     case WM_SIZE: if (a == SIZE_RESTORED && IsWindowVisible(w) && A) { RECT r; GetWindowRect(w, &r); A->winW = r.right - r.left; A->winH = r.bottom - r.top; } InvalidateRect(w, nullptr, FALSE); return 0;
     case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: {
-        if (keys) { keys = false; dirty = ~0u; } int i = hit(l); if (i < 0) return 0; const Control& c = C[i]; if (c.kind != Knob && c.kind != Fader) { press(i); return 0; } if (!enabled(c)) return 0;
-        if (m == WM_LBUTTONDBLCLK) { if (!(isBus(c) && A->direct[busOf(c)])) *c.v = c.def; touch(c.panel); A->save(); return 0; }
-        dragY = (float)GET_Y_LPARAM(l); dragPos = getPos(c); if (c.kind == Fader) { float y = (dragY - oy) / sc; RectF k = capRect(c); if (y < k.Y || y > k.GetBottom()) { dragPos = 1 - (y - c.r.Y - 12) / (c.r.Height - 24); setPos(c, dragPos); } }
+        if (keys) { keys = false; dirty = ~0u; } int i = hit(l); if (i < 0) return 0; const Control& c = C[i]; if (c.kind != Knob && c.kind != Fader && c.kind != Slider) { press(i); return 0; } if (!enabled(c)) return 0;
+        if (m == WM_LBUTTONDBLCLK) { if (!(c.kind == Fader && isBus(c) && A->direct[busOf(c)])) *c.v = c.def; touch(c.panel); A->save(); return 0; }
+        dragY = (float)GET_Y_LPARAM(l); dragX = (float)GET_X_LPARAM(l); dragPos = getPos(c); if (c.kind == Slider) { float at = ((dragX - ox) / sc - c.r.X - 12) / (c.r.Width - 24); if (std::fabs(at - dragPos) * (c.r.Width - 24) > 12) { dragPos = at; setPos(c, at); } } if (c.kind == Fader) { float y = (dragY - oy) / sc; RectF k = capRect(c); if (y < k.Y || y > k.GetBottom()) { dragPos = 1 - (y - c.r.Y - 12) / (c.r.Height - 24); setPos(c, dragPos); } }
         drag = i; SetCapture(w); touch(c.panel); return 0; }
     case WM_MOUSEMOVE:
-        if (drag >= 0) { const Control& c = C[drag]; float y = (float)GET_Y_LPARAM(l), k = (a & MK_SHIFT) ? .2f : 1.f; dragPos += (dragY - y) / sc / (c.kind == Fader ? c.r.Height - 24 : 160) * k; dragY = y; setPos(c, dragPos); touch(PANEL_HELP); }
+        if (drag >= 0) { const Control& c = C[drag]; float y = (float)GET_Y_LPARAM(l), k = (a & MK_SHIFT) ? .2f : 1.f, x = (float)GET_X_LPARAM(l); if (c.kind == Slider) dragPos += (x - dragX) / sc / (c.r.Width - 24) * k; dragX = x; if (c.kind != Slider) dragPos += (dragY - y) / sc / (c.kind == Fader ? c.r.Height - 24 : 160) * k; dragY = y; setPos(c, dragPos); touch(PANEL_HELP); }
         else setHover(hit(l)); if (!tracking) { TRACKMOUSEEVENT t{sizeof t, TME_LEAVE, w, 0}; TrackMouseEvent(&t); tracking = true; } return 0;
     case WM_MOUSELEAVE: tracking = false; setHover(-1); return 0;
     case WM_LBUTTONUP: case WM_CAPTURECHANGED: if (drag >= 0) { touch(C[drag].panel); touch(PANEL_HELP); drag = -1; if (m == WM_LBUTTONUP) ReleaseCapture(); A->save(); } return 0;
     case WM_MOUSEWHEEL: { POINT p = {GET_X_LPARAM(l), GET_Y_LPARAM(l)}; ScreenToClient(w, &p); int i = hit(MAKELPARAM(p.x, p.y)); if (i >= 0) nudge(i, GET_WHEEL_DELTA_WPARAM(a) / 120.f * (GetKeyState(VK_SHIFT) < 0 ? .25f : 1)); return 0; }
     case WM_SETCURSOR: if (LOWORD(l) == HTCLIENT) { SetCursor(LoadCursor(nullptr, hover >= 0 && enabled(C[hover]) ? IDC_HAND : IDC_ARROW)); return TRUE; } break;
     case WM_KEYDOWN: { int n = (int)C.size();
-        if (a == VK_TAB) { keys = true; focus = focus < 0 ? 0 : (focus + (GetKeyState(VK_SHIFT) < 0 ? n - 1 : 1)) % n; dirty = ~0u; }
+        if (a == VK_TAB) { keys = true; do focus = focus < 0 ? 0 : (focus + (GetKeyState(VK_SHIFT) < 0 ? n - 1 : 1)) % n; while (!visible(C[focus])); dirty = ~0u; }
         else if (keys && focus >= 0) { if (a == VK_UP || a == VK_RIGHT) nudge(focus, 1); else if (a == VK_DOWN || a == VK_LEFT) nudge(focus, -1); else if (a == VK_SPACE || a == VK_RETURN) press(focus); } return 0; }
     case WM_HOTKEY: command(ID_MIC); return 0;
     case WM_DPICHANGED: { RECT* r = (RECT*)l; SetWindowPos(w, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE); return 0; }
@@ -314,9 +417,9 @@ static LRESULT CALLBACK proc(HWND w, UINT m, WPARAM a, LPARAM l) {
         if (l == WM_LBUTTONUP) show();
         if (l == WM_RBUTTONUP) { HMENU k = CreatePopupMenu(); AppendMenuW(k, MF_STRING, ID_SHOW, L"Mikseri göster"); AppendMenuW(k, MF_STRING | (A->P.strip[MIC].mute ? MF_CHECKED : 0), ID_MIC, L"Mikrofonu sustur"); AppendMenuW(k, MF_STRING, ID_REC, A->rec.on ? L"Kaydı durdur" : L"Kaydı başlat"); AppendMenuW(k, MF_STRING | (A->power ? MF_CHECKED : 0), ID_POWER, L"Motor açık"); AppendMenuW(k, MF_SEPARATOR, 0, nullptr); AppendMenuW(k, MF_STRING, ID_EXIT, L"Çıkış"); POINT p; GetCursorPos(&p); SetForegroundWindow(w); int id = TrackPopupMenu(k, TPM_RETURNCMD, p.x, p.y, 0, w, nullptr); DestroyMenu(k); if (id) command(id); }
         return 0;
-    case WM_CLOSE: if (A->trayOnClose) { ShowWindow(w, SW_HIDE); if (!A->traySeen) { A->traySeen = true; tray(NIM_MODIFY, L"Mikser arka planda çalışıyor. Açmak için bu simgeye tıkla, kapatmak için sağ tıklayıp Çıkış de."); A->save(); } } else DestroyWindow(w); return 0;
-    case WM_ENDSESSION: if (a) { A->rec.stop(); A->save(); } return 0;
-    case WM_DESTROY: KillTimer(w, T_METER); tray(NIM_DELETE); PostQuitMessage(0); return 0;
+    case WM_CLOSE: syncEnd(true); if (A->trayOnClose) { ShowWindow(w, SW_HIDE); if (!A->traySeen) { A->traySeen = true; tray(NIM_MODIFY, L"Mikser arka planda çalışıyor. Açmak için bu simgeye tıkla, kapatmak için sağ tıklayıp Çıkış de."); A->save(); } } else DestroyWindow(w); return 0;
+    case WM_ENDSESSION: if (a) { syncEnd(true); A->rec.stop(); A->leaveFull(); A->save(); } return 0;
+    case WM_DESTROY: syncEnd(true); A->leaveFull(); KillTimer(w, T_METER); tray(NIM_DELETE); PostQuitMessage(0); return 0;
     }
     if (m == taskbar && A) tray(NIM_ADD);
     return DefWindowProcW(w, m, a, l);

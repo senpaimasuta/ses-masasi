@@ -1,6 +1,7 @@
 // Karıştırma çekirdeğinin bilgisayarsız testi:  g++ -O2 -std=c++17 -Isrc testler/test_mixer.cpp && ./a.out
 #include "mixer.h"
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 static int bad = 0;
 static void check(const char* name, bool ok, double v) { printf("%-58s %10.3f  %s\n", name, v, ok ? "tamam" : "HATA"); bad += !ok; }
@@ -52,5 +53,11 @@ int main() {
     { // Windows ses duzeyi yalniz bilgisayar sesini kisar, kayda islemez
       for (int route : {0, (int)REC}) { Rig r(48000, route); r.sig = [](int i, double t) { return i == PC ? .25f * sn(1000, t) : i == MIC ? .25f * sn(500, t) : 0; }; r.P.strip[PC].route[route] = r.P.strip[MIC].route[route] = true; r.P.system = -20; auto o = r.run(2); float a = db(amp(o, 1000, 48000, 48000)), want = route == REC ? -12.04f : -32.04f;
         check(route == REC ? "Windows sesi kaydi etkilemez (dB)" : "Windows sesi -20 dB bilgisayari kisar (dB)", fabs(a - want) < .05, a); check("  mikrofon ayni kalir (dB)", fabs(db(amp(o, 500, 48000, 48000)) + 12.04) < .05, db(amp(o, 500, 48000, 48000))); } }
+    { // Farkli anlarda acilan iki cikis, kaynak duzensiz gelse de kisa surede ayni yeri calmali
+      double worst = 0; for (int seed = 1; seed <= 20; seed++) { srand(seed); Ring g; Reader X(48000, 48000, 10), Y(48000, 48000, 10); std::vector<float> a(960), x(960), y(960); uint64_t ph = 0; double tS = 0, next = 0, sum = 0; int cnt = 0;
+        for (int k = 0; k < 450; k++) { double tD = k * .01 + .005; while (next <= tD) { for (int i = 0; i < 480; i++) a[i*2] = a[i*2+1] = (float)((ph + i) / 1e6); ph += 480; g.write(a.data(), 480, (int64_t)(next * 1e9)); tS += .01; next = tS + .009 * rand() / RAND_MAX; }
+          X.process(g, x.data(), 480, 0, (int64_t)(tD * 1e9)); if (k >= 103) { Y.process(g, y.data(), 480, 0, (int64_t)(tD * 1e9)); if (k >= 350) { sum += (x[400] - y[400]) * 1e6 / 48; cnt++; } } }
+        worst = std::max(worst, fabs(sum / cnt)); }
+      check("Acildiktan 3 sn sonra iki cikis arasi fark (ms)", worst < .6, worst); }
     printf(bad ? "\n%d test basarisiz\n" : "\nButun testler gecti\n", bad); return bad;
 }

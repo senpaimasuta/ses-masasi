@@ -126,10 +126,19 @@ private:
 
 class InputNode : public Node {
 public:
+    enum Probe { Idle, Asked, Passed, Broken };
+    std::atomic<bool> click{false}; // eşitleme: saniyede bir "tık", bilgisayar sesiyle aynı yoldan geçer
+    std::atomic<int> probe{Idle};   // aygıtın sesi geçirip geçirmediğini duyulmaz bir sesle sınar
     InputNode(Source& s, bool loop) : src(s), loopback(loop) {}
 protected:
     HRESULT run(const std::wstring& dev, uint32_t g) override { HRESULT h = capture(dev, g); src.rate = 0; return h; }
 private:
+    static void clickTone(float* o, UINT32 n, double rate, uint64_t& at) {
+        for (UINT32 i = 0; i < n; i++, at++) { double t = (at % (uint64_t)rate) / rate; o[i*2] = o[i*2+1] = t < 0.012 ? (float)(0.4 * std::sin(6.283185307 * 1800 * t) * std::exp(-t / 0.0025)) : 0.f; }
+    }
+    static void probeTone(float* o, UINT32 n, double rate, uint64_t& at) { // -50 dB, 15 kHz
+        double hz = std::min(15000.0, rate * 0.3); for (UINT32 i = 0; i < n; i++, at++) o[i*2] = o[i*2+1] = (float)(0.00316 * std::sin(6.283185307 * hz * (at % (uint64_t)rate) / rate));
+    }
     HRESULT capture(const std::wstring& dev, uint32_t g) {
         Com<IMMDeviceEnumerator> en; Com<IMMDevice> d; Com<IAudioClient> cl; Com<IAudioCaptureClient> cap; WAVEFORMATEX* w = nullptr; Format f; RenderStream quiet; HRESULT h;
         if (loopback && FAILED(h = quiet.open(dev))) return h; // sessiz akış: hiçbir şey çalmazken de yakalama aksın
@@ -142,15 +151,24 @@ private:
         if (FAILED(h) || FAILED(h = d->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&cl)) || FAILED(h = cl->GetMixFormat(&w))) return h;
         h = f.set(w) ? cl->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2000000, 0, w, nullptr) : AUDCLNT_E_UNSUPPORTED_FORMAT; CoTaskMemFree(w);
         if (FAILED(h) || FAILED(h = cl->GetService(__uuidof(IAudioCaptureClient), (void**)&cap)) || FAILED(h = cl->Start()) || (loopback && FAILED(h = quiet.client->Start()))) return h;
-        src.epoch++; src.rate = f.rate; state = State::Live; std::vector<float> t;
+        src.epoch++; src.rate = f.rate; state = State::Live; std::vector<float> t; uint64_t clickAt = 0, probeAt = 0; int64_t probeEnd = 0;
         while (alive(g)) {
             WaitForSingleObject(loopback ? quiet.ev : ev, 4); // ev: ayar değişirse hemen uyan
-            if (loopback) { UINT32 n; if (FAILED(h = quiet.room(n))) return h; BYTE* p; if (n) { if (FAILED(h = quiet.render->GetBuffer(n, &p))) return h; quiet.render->ReleaseBuffer(n, AUDCLNT_BUFFERFLAGS_SILENT); } }
+            if (loopback) {
+                if (probe == Asked) { if (!probeEnd) { probeEnd = nowNs() + 2000000000LL; probeAt = 0; } else if (nowNs() > probeEnd) { probe = Broken; probeEnd = 0; } }
+                UINT32 n; if (FAILED(h = quiet.room(n))) return h;
+                if (n) {
+                    BYTE* p; if (FAILED(h = quiet.render->GetBuffer(n, &p))) return h; DWORD fl = AUDCLNT_BUFFERFLAGS_SILENT;
+                    if (click || probe == Asked) { t.resize((size_t)n * 2); if (click) clickTone(t.data(), n, quiet.f.rate, clickAt); else probeTone(t.data(), n, quiet.f.rate, probeAt); quiet.f.fromStereo(t.data(), n, p); fl = 0; }
+                    if (!click) clickAt = 0;
+                    quiet.render->ReleaseBuffer(n, fl);
+                }
+            }
             UINT32 k = 0;
             while (SUCCEEDED(h = cap->GetNextPacketSize(&k)) && k) {
                 BYTE* p; DWORD fl; h = cap->GetBuffer(&p, &k, &fl, nullptr, nullptr); if (FAILED(h)) return h; if (h == AUDCLNT_S_BUFFER_EMPTY) break;
                 if (fl & AUDCLNT_BUFFERFLAGS_SILENT) src.ring.write(nullptr, k, nowNs());
-                else { t.resize((size_t)k * 2); f.toStereo(p, k, t.data()); src.ring.write(t.data(), k, nowNs()); float pk[2] = {0, 0}; for (UINT32 i = 0; i < k * 2; i++) pk[i & 1] = std::max(pk[i & 1], std::fabs(t[i])); holdPeak(src.peak[0], pk[0]); holdPeak(src.peak[1], pk[1]); }
+                else { t.resize((size_t)k * 2); f.toStereo(p, k, t.data()); src.ring.write(t.data(), k, nowNs()); float pk[2] = {0, 0}; for (UINT32 i = 0; i < k * 2; i++) pk[i & 1] = std::max(pk[i & 1], std::fabs(t[i])); if (probe == Asked && probeEnd && std::max(pk[0], pk[1]) > 3e-4f) { probe = Passed; probeEnd = 0; } holdPeak(src.peak[0], pk[0]); holdPeak(src.peak[1], pk[1]); }
                 cap->ReleaseBuffer(k);
             }
             if (FAILED(h)) return h;

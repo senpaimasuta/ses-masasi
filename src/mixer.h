@@ -63,7 +63,7 @@ public:
             s.gl = L; s.gr = R;
         }
         float a = 1;
-        if (B) { a = B->mute ? 0.f : dbToLin(B->gain); lo.process(out, n, B->bass); hi.process(out, n, B->treble); if (B->mono) for (int k = 0; k < n; k++) out[k*2] = out[k*2+1] = (out[k*2] + out[k*2+1]) * .5f; }
+        if (B) { a = B->mute && sync < 0 ? 0.f : dbToLin(B->gain); lo.process(out, n, B->bass); hi.process(out, n, B->treble); if (B->mono) for (int k = 0; k < n; k++) out[k*2] = out[k*2+1] = (out[k*2] + out[k*2+1]) * .5f; }
         for (int k = 0; k < n; k++) { float m = g + (a - g) * (k + 1.f) / n; out[k*2] *= m; out[k*2+1] *= m; } g = a;
         lim.process(out, n);
     }

@@ -1,11 +1,50 @@
 // Uygulama durumu: cihaz listesi, ayar dosyası ve motorun yönetimi
 #pragma once
 #include "engine.h"
+#include "control.h"
 #include <endpointvolume.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <shlobj.h>
+#include <tlhelp32.h>
 
 typedef std::wstring S;
+
+// Windows'un ana çıkışını okumak ve değiştirmek. Değiştirmek için belgelenmiş bir yol yok; ses değiştirme araçlarının
+// yıllardır kullandığı IPolicyConfig arayüzü kullanılır. Başarısız olursa yalnızca Tam denetim açılmaz.
+namespace output {
+#ifdef WINE_TEST // Wine'da bu arayüz yok: testte "Windows'un seçimi" bir dosyada tutulur
+inline S fake(int role, const S* set = nullptr) { S f = L"C:\\varsayilan" + std::to_wstring(role) + L".txt"; wchar_t b[300] = L""; if (set) { FILE* o = _wfopen(f.c_str(), L"w"); if (!o) return L""; fputws(set->c_str(), o); fclose(o); return *set; } if (FILE* i = _wfopen(f.c_str(), L"r")) { fgetws(b, 300, i); fclose(i); } return b; }
+#endif
+inline S get(IMMDeviceEnumerator* en, int role) {
+#ifdef WINE_TEST
+    S v = fake(role); if (!v.empty()) return v;
+#endif
+    Com<IMMDevice> d; LPWSTR id = nullptr; S r;
+    if (SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, role ? eCommunications : eConsole, &d)) && SUCCEEDED(d->GetId(&id))) { r = id; CoTaskMemFree(id); }
+    return r;
+}
+struct PolicyConfig : IUnknown { // yalnızca SetDefaultEndpoint çağrılır, öncekiler sırayı tutmak içindir
+    virtual HRESULT STDMETHODCALLTYPE unused1() = 0; virtual HRESULT STDMETHODCALLTYPE unused2() = 0; virtual HRESULT STDMETHODCALLTYPE unused3() = 0; virtual HRESULT STDMETHODCALLTYPE unused4() = 0; virtual HRESULT STDMETHODCALLTYPE unused5() = 0;
+    virtual HRESULT STDMETHODCALLTYPE unused6() = 0; virtual HRESULT STDMETHODCALLTYPE unused7() = 0; virtual HRESULT STDMETHODCALLTYPE unused8() = 0; virtual HRESULT STDMETHODCALLTYPE unused9() = 0; virtual HRESULT STDMETHODCALLTYPE unused10() = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetDefaultEndpoint(LPCWSTR id, ERole role) = 0;
+};
+inline bool set(IMMDeviceEnumerator* en, int role, const S& id) {
+#ifdef WINE_TEST
+    return !fake(role, &id).empty();
+#endif
+    static const GUID cls = {0x870af99c, 0x171d, 0x4f9e, {0xaf, 0x0d, 0xe6, 0x3d, 0xf4, 0x0c, 0x2b, 0xc9}}, iid = {0xf8679f50, 0x850a, 0x41cf, {0x9c, 0x72, 0x43, 0x0f, 0x29, 0x02, 0x90, 0xc8}};
+    Com<PolicyConfig> pc; if (FAILED(CoCreateInstance(cls, nullptr, CLSCTX_ALL, iid, (void**)&pc))) return false;
+    if (role) { if (FAILED(pc->SetDefaultEndpoint(id.c_str(), eCommunications))) return false; }
+    else if (FAILED(pc->SetDefaultEndpoint(id.c_str(), eConsole)) || FAILED(pc->SetDefaultEndpoint(id.c_str(), eMultimedia))) return false;
+    for (int i = 0; i < 50; i++) { if (get(en, role) == id) return true; Sleep(20); } // Windows'un değişikliği işlemesini bekle
+    return false;
+}
+inline bool voicemeeterOpen() {
+    HANDLE h = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0); if (h == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W e; e.dwSize = sizeof e; bool on = false; for (BOOL k = Process32FirstW(h, &e); k && !on; k = Process32NextW(h, &e)) on = lowerAscii(e.szExeFile).compare(0, 11, L"voicemeeter") == 0;
+    CloseHandle(h); return on;
+}
+}
 struct Device { S id, name, kind; S full() const { return kind.empty() || kind == name ? name : name + L"  (" + kind + L")"; } };
 
 class App {
@@ -13,18 +52,18 @@ public:
     Params P; Source src[STRIPS]; InputNode in[STRIPS] = {{src[MIC], false}, {src[AUX], false}, {src[PC], true}};
     OutputNode out[BUSES] = {{P, src, 0}, {P, src, 1}, {P, src, 2}, {P, src, 3}}; Recorder rec;
     std::vector<Device> outs, ins; S defOut, inId[STRIPS], busId[BUSES]; // inId[PC] boşsa Windows ana çıkışı izlenir
-    Com<IAudioEndpointVolume> vol[BUSES]; bool direct[BUSES] = {}; bool power = true, trayOnClose = true, hotkey = false, traySeen = false; int winW = 0, winH = 0;
-    Com<IMMDeviceEnumerator> en;
+    Com<IAudioEndpointVolume> vol[BUSES]; bool direct[BUSES] = {}; bool power = true, full = false, trayOnClose = true, hotkey = false, traySeen = false; int winW = 0, winH = 0;
+    Com<IMMDeviceEnumerator> en; S scene; // son seçilen sahne
+    DefaultGuard guard{guardOps()};      // tam denetim: full istek, guard.active() gerçek durum
 
     bool init() {
         if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void**)&en))) return false;
         for (auto& n : in) n.launch(); for (auto& n : out) n.launch();
-        list(); load(); apply(); return true;
+        list(); load(); healOutput(); if (full && power) enterFull(); apply(); return true;
     }
-    void shutdown() { rec.stop(); for (auto& n : in) n.quit(); for (auto& n : out) n.quit(); save(); }
+    void shutdown() { rec.stop(); leaveFull(); for (auto& n : in) n.quit(); for (auto& n : out) n.quit(); save(); }
     void list() {
-        outs = enumerate(eRender); ins = enumerate(eCapture); defOut.clear(); Com<IMMDevice> d; LPWSTR id;
-        if (SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eConsole, &d)) && SUCCEEDED(d->GetId(&id))) { defOut = id; CoTaskMemFree(id); }
+        outs = enumerate(eRender); ins = enumerate(eCapture); defOut = output::get(en.p, 0);
     }
     S pcSource() const { return inId[PC].empty() ? defOut : inId[PC]; }
     static const Device* find(const std::vector<Device>& v, const S& id) { for (auto& d : v) if (d.id == id) return &d; return nullptr; }
@@ -38,18 +77,112 @@ public:
             if (direct[b] && here) { Com<IMMDevice> d; if (SUCCEEDED(en->GetDevice(busId[b].c_str(), &d))) d->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, (void**)&vol[b]); }
         }
     }
+    // ---- Tam denetim: Windows sesi sanal aygıta çalar, mikser oradan alıp bütün kulaklıklara kendisi verir
+    enum Full { Done, NoVirtual, VoicemeeterOpen, Refused };
+    Full enterFull() {
+        if (guard.active()) return Done;
+        list(); const Device* best = nullptr; int top = 0; bool blocked = false, vm = output::voicemeeterOpen();
+        for (auto& d : outs) {
+            int s = virtualScore(d.name, d.kind); bool used = false; for (auto& b : busId) used |= b == d.id && d.id != defOut; // Discord'a ayrılmış kabloya dokunma
+            if (!s || used) continue; if (vm && isVoicemeeter(d.name, d.kind)) { blocked = true; continue; }
+            if (s > top) { top = s; best = &d; }
+        }
+        if (!best) return blocked ? VoicemeeterOpen : NoVirtual;
+        S virt = best->id; if (!guard.enter(virt)) return Refused;
+        S real = guard.record().main; int slot = -1; inId[PC].clear();
+        for (auto& b : busId) if (b == virt) b.clear();
+        for (int b = 0; b < BUSES && slot < 0; b++) if (busId[b] == real) slot = b;
+        for (int b = 0; b < BUSES && slot < 0; b++) if (busId[b].empty()) pickBus(slot = b, real);
+        if (slot >= 0) { P.strip[PC].route[slot] = true; P.bus[slot].mute = false; if (P.bus[slot].gain <= -60) P.bus[slot].gain = 0; } // eski ana çıkış susmasın
+        openSystemVolume(true); list(); apply(); in[PC].probe = InputNode::Asked; deadline = GetTickCount() + 6000; return Done;
+    }
+    bool leaveFull() {
+        deadline = 0; in[PC].probe = InputNode::Idle; P.system = 0; if (!guard.active()) return true;
+        if (sysVol) { sysVol->SetMasterVolumeLevelScalar(oldLevel, nullptr); sysVol->SetMute(oldMute, nullptr); sysVol.reset(); }
+        bool ok = guard.leave(); list(); apply(); return ok;
+    }
+    // Cihazlar değişince çağrılır. Kullanıcı ana çıkışı kendisi değiştirdiyse onun seçimi kalır: true döner.
+    bool devicesChanged() {
+        list(); bool off = false;
+        if (guard.lost()) { off = full; full = false; leaveFull(); }
+        else if (guard.active() && (!full || !power)) leaveFull(); // önceki geri alma yarım kaldıysa
+        else if (full && power) enterFull();
+        return off;
+    }
+    // Saniyede birkaç kez çağrılır: Windows ses tuşlarını izler. Sanal aygıt sesi geçirmiyorsa her şeyi geri alır ve true döner.
+    bool poll() {
+        if (guard.active() && sysVol) {
+            float db = 0, lo, hi, st, sc = 1; BOOL m = FALSE; sysVol->GetMasterVolumeLevel(&db); sysVol->GetVolumeRange(&lo, &hi, &st); sysVol->GetMasterVolumeLevelScalar(&sc); sysVol->GetMute(&m);
+            P.system = m || sc <= 0 ? -60.f : std::max(-59.f, std::min(0.f, db - hi)); systemPercent = m ? 0 : (int)lrintf(sc * 100);
+        }
+        if (!deadline) return false;
+        int s = in[PC].probe; if (s == InputNode::Passed) { deadline = 0; return false; }
+        if (s != InputNode::Broken && (int)(GetTickCount() - deadline) < 0) return false;
+        full = false; leaveFull(); return true;
+    }
+    int systemPercent = 100;
+
+    // ---- Kulaklık başına hatırlanan gecikme
+    void pickBus(int b, const S& id) { busId[b] = id; P.bus[b].delay = 0; if (!id.empty()) { wchar_t t[32]; GetPrivateProfileStringW(L"gecikme", id.c_str(), L"0", t, 32, file().c_str()); P.bus[b].delay = std::max(0.f, std::min(500.f, _wtoi(t) / 100.f)); } }
+
+    // ---- Sahneler: her biri %APPDATA%\SesMasasi\sahneler altında bir dosya. Cihazlar ve gecikmeler sahneye girmez.
+    static S sceneFile(const S& name) { return folder(CSIDL_APPDATA, L"SesMasasi\\sahneler") + L"\\" + name + L".ini"; }
+    static std::vector<S> scenes() {
+        std::vector<S> v; WIN32_FIND_DATAW f; HANDLE h = FindFirstFileW(sceneFile(L"*").c_str(), &f);
+        if (h != INVALID_HANDLE_VALUE) { do { S n = f.cFileName; if (n.size() > 4) v.push_back(n.substr(0, n.size() - 4)); } while (FindNextFileW(h, &f)); FindClose(h); }
+        return v;
+    }
+    void saveScene(const S& name) { mixIo(true, sceneFile(name)); scene = name; save(); }
+    void loadScene(const S& name) { mixIo(false, sceneFile(name)); scene = name; save(); }
+    void deleteScene(const S& name) { DeleteFileW(sceneFile(name).c_str()); if (scene == name) scene.clear(); save(); }
+
     void retry() { for (auto& n : in) if (n.state == State::Failed) n.restart(); for (auto& n : out) if (n.state == State::Failed) n.restart(); }
 
-    static S folder(int csidl, const wchar_t* sub) { wchar_t p[MAX_PATH] = L""; SHGetFolderPathW(nullptr, csidl, nullptr, 0, p); S d = S(p) + L"\\" + sub; CreateDirectoryW(d.c_str(), nullptr); return d; }
+    static S folder(int csidl, const wchar_t* sub) { // son klasörü oluşturur
+        wchar_t p[MAX_PATH] = L""; SHGetFolderPathW(nullptr, csidl, nullptr, 0, p); S d = S(p) + L"\\" + sub; CreateDirectoryW(d.c_str(), nullptr); return d; }
     S recFolder() const { return folder(CSIDL_MYMUSIC, L"Ses Masası"); }
     bool record() { SYSTEMTIME t; GetLocalTime(&t); wchar_t b[80]; swprintf(b, 80, L"\\Kayıt %04d-%02d-%02d %02d.%02d.%02d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond); return rec.start(P, src, recFolder() + b); }
 
     void save() { io(true); }
     void load() {
         for (int i = 0; i < STRIPS; i++) { for (int r = 0; r < BUSES; r++) P.strip[i].route[r] = i == PC; P.strip[i].route[REC] = true; }
-        busId[0] = defOut; io(false);
+        busId[0] = virtualDefault() ? S() : defOut; io(false); starterScenes();
     }
 private:
+    Com<IAudioEndpointVolume> sysVol; float oldLevel = 1; BOOL oldMute = FALSE; DWORD deadline = 0;
+    bool virtualDefault() const { auto* d = find(outs, defOut); return d && virtualScore(d->name, d->kind); }
+    static S file() { return folder(CSIDL_APPDATA, L"SesMasasi") + L"\\ayar.ini"; }
+    DefaultGuard::Ops guardOps() {
+        DefaultGuard::Ops o; o.get = [this](int r) { return output::get(en.p, r); }; o.set = [this](int r, const S& id) { return output::set(en.p, r, id); };
+        o.store = [](const OutputRecord& r) {
+            S f = file(); if (r.virt.empty()) WritePrivateProfileStringW(L"anacikis", nullptr, nullptr, f.c_str());
+            else { WritePrivateProfileStringW(L"anacikis", L"eski", r.main.c_str(), f.c_str()); WritePrivateProfileStringW(L"anacikis", L"iletisim", r.comm.c_str(), f.c_str()); WritePrivateProfileStringW(L"anacikis", L"sanal", r.virt.c_str(), f.c_str()); }
+            WritePrivateProfileStringW(nullptr, nullptr, nullptr, f.c_str()); // hemen diske
+        };
+        o.present = [this](const S& id) { Com<IMMDevice> d; DWORD st = 0; return SUCCEEDED(en->GetDevice(id.c_str(), &d)) && SUCCEEDED(d->GetState(&st)) && st == DEVICE_STATE_ACTIVE; };
+        o.spare = [this](const S& no) { auto real = enumerate(eRender); for (auto& b : busId) for (auto& d : real) if (d.id == b && b != no && !virtualScore(d.name, d.kind)) return b; for (auto& d : real) if (d.id != no && !virtualScore(d.name, d.kind)) return d.id; return S(); };
+        return o;
+    }
+    void healOutput() { // program geçen sefer kapanamadan durduysa ana çıkış hâlâ sanal aygıttadır
+        S f = file(); auto get = [&](const wchar_t* k) { wchar_t b[300]; GetPrivateProfileStringW(L"anacikis", k, L"", b, 300, f.c_str()); return S(b); }; OutputRecord r{get(L"sanal"), get(L"eski"), get(L"iletisim")};
+        if (r.virt.empty()) return; guard.recall(r); openSystemVolume(false); leaveFull();
+    }
+    void openSystemVolume(bool fresh) { // sanal aygıtın düzeyi %100'e alınır, eskisi saklanır
+        S f = file(); wchar_t b[32]; Com<IMMDevice> d; sysVol.reset(); oldLevel = 1; oldMute = FALSE;
+        if (FAILED(en->GetDevice(guard.record().virt.c_str(), &d)) || FAILED(d->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, (void**)&sysVol))) return;
+        if (fresh) {
+            sysVol->GetMasterVolumeLevelScalar(&oldLevel); sysVol->GetMute(&oldMute); WritePrivateProfileStringW(L"anacikis", L"duzey", std::to_wstring((int)lrintf(oldLevel * 1000)).c_str(), f.c_str()); WritePrivateProfileStringW(L"anacikis", L"sustur", oldMute ? L"1" : L"0", f.c_str());
+            sysVol->SetMute(FALSE, nullptr); sysVol->SetMasterVolumeLevelScalar(1.f, nullptr);
+        } else { GetPrivateProfileStringW(L"anacikis", L"duzey", L"1000", b, 32, f.c_str()); oldLevel = std::max(0.f, std::min(1.f, _wtoi(b) / 1000.f)); GetPrivateProfileStringW(L"anacikis", L"sustur", L"0", b, 32, f.c_str()); oldMute = b[0] == L'1'; }
+    }
+    void starterScenes() { // ilk açılışta üç hazır sahne; yalnızca ses işleme ayarları, yollara ve faderlere dokunmaz
+        wchar_t b[8]; S f = file(); GetPrivateProfileStringW(L"genel", L"sahneler_hazir", L"0", b, 8, f.c_str()); if (b[0] == L'1') return;
+        struct Row { const wchar_t* name; int strip, bass, mid, treble, gate, comp, duck; };
+        static const Row rows[] = {{L"Oyun", MIC, 0, 0, 0, 400, 400, 0}, {L"Oyun", PC, 0, 0, 0, 0, 0, 0}, {L"Yayın", MIC, 0, 0, 200, 400, 450, 0}, {L"Yayın", PC, 0, 0, 0, 0, 0, 1200}, {L"Gece", MIC, 0, 0, 0, 400, 400, 0}, {L"Gece", PC, -600, 0, 0, 0, 500, 0}};
+        for (auto& r : rows) { S to = sceneFile(r.name), sec = L"giris" + std::to_wstring(r.strip + 1); auto put = [&](const wchar_t* k, int v) { WritePrivateProfileStringW(sec.c_str(), k, std::to_wstring(v).c_str(), to.c_str()); };
+            put(L"bas", r.bass); put(L"orta", r.mid); put(L"tiz", r.treble); put(L"kapi", r.gate); put(L"sikistir", r.comp); put(L"kis", r.duck); }
+        WritePrivateProfileStringW(L"genel", L"sahneler_hazir", L"1", f.c_str());
+    }
     std::vector<Device> enumerate(EDataFlow flow) {
         std::vector<Device> v; Com<IMMDeviceCollection> c; UINT n = 0; if (SUCCEEDED(en->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, &c))) c->GetCount(&n);
         for (UINT i = 0; i < n; i++) {
@@ -62,18 +195,27 @@ private:
         }
         return v;
     }
-    void io(bool w) { // aynı liste hem okur hem yazar
-        S f = folder(CSIDL_APPDATA, L"SesMasasi") + L"\\ayar.ini"; S sec;
-        auto str = [&](const wchar_t* k, S& v) { if (w) WritePrivateProfileStringW(sec.c_str(), k, v.c_str(), f.c_str()); else { wchar_t b[512]; GetPrivateProfileStringW(sec.c_str(), k, v.c_str(), b, 512, f.c_str()); v = b; } };
-        auto num = [&](const wchar_t* k, std::atomic<float>& v, float lo, float hi) { S s = std::to_wstring((int)lrintf(v * 100)); str(k, s); v = std::max(lo, std::min(hi, (float)_wtoi(s.c_str()) / 100.f)); };
-        auto bit = [&](const wchar_t* k, auto& v) { S s = v ? L"1" : L"0"; str(k, s); v = s == L"1"; };
-        auto whole = [&](const wchar_t* k, int& v) { S s = std::to_wstring(v); str(k, s); v = _wtoi(s.c_str()); };
+    struct Ini { // aynı satır hem okur hem yazar
+        bool w; S f, sec;
+        void str(const S& k, S& v) { if (w) WritePrivateProfileStringW(sec.c_str(), k.c_str(), v.c_str(), f.c_str()); else { wchar_t b[512]; GetPrivateProfileStringW(sec.c_str(), k.c_str(), v.c_str(), b, 512, f.c_str()); v = b; } }
+        void num(const wchar_t* k, std::atomic<float>& v, float lo, float hi) { S s = std::to_wstring((int)lrintf(v * 100)); str(k, s); if (!w) v = std::max(lo, std::min(hi, (float)_wtoi(s.c_str()) / 100.f)); }
+        template <class B> void bit(const S& k, B& v) { S s = v ? L"1" : L"0"; str(k, s); if (!w) v = s == L"1"; }
+        void whole(const wchar_t* k, int& v) { S s = std::to_wstring(v); str(k, s); v = _wtoi(s.c_str()); }
+    };
+    void mixIo(bool w, const S& f) { // sahnelerin de ayar dosyasının da ortak kısmı
+        Ini n{w, f, S()};
         for (int i = 0; i < STRIPS; i++) {
-            sec = L"giris" + std::to_wstring(i + 1); StripParams& p = P.strip[i]; str(L"cihaz", inId[i]);
-            num(L"ses", p.gain, -60, 12); num(L"bas", p.bass, -12, 12); num(L"orta", p.mid, -12, 12); num(L"tiz", p.treble, -12, 12); num(L"kapi", p.gate, 0, 10); num(L"sikistir", p.comp, 0, 10); num(L"denge", p.pan, -1, 1); num(L"kis", p.duck, 0, 30);
-            bit(L"sessiz", p.mute); bit(L"mono", p.mono); for (int r = 0; r < ROUTES; r++) bit((L"yol" + std::to_wstring(r + 1)).c_str(), p.route[r]);
+            n.sec = L"giris" + std::to_wstring(i + 1); StripParams& p = P.strip[i];
+            n.num(L"ses", p.gain, -60, 12); n.num(L"bas", p.bass, -12, 12); n.num(L"orta", p.mid, -12, 12); n.num(L"tiz", p.treble, -12, 12); n.num(L"kapi", p.gate, 0, 10); n.num(L"sikistir", p.comp, 0, 10); n.num(L"denge", p.pan, -1, 1); n.num(L"kis", p.duck, 0, 30);
+            n.bit(L"sessiz", p.mute); n.bit(L"mono", p.mono); for (int r = 0; r < ROUTES; r++) n.bit(L"yol" + std::to_wstring(r + 1), p.route[r]);
         }
-        for (int b = 0; b < BUSES; b++) { sec = L"cikis" + std::to_wstring(b + 1); BusParams& p = P.bus[b]; str(L"cihaz", busId[b]); num(L"ses", p.gain, -60, 12); num(L"bas", p.bass, -12, 12); num(L"tiz", p.treble, -12, 12); num(L"gecikme", p.delay, 0, 500); bit(L"sessiz", p.mute); bit(L"mono", p.mono); }
-        sec = L"genel"; bit(L"motor", power); bit(L"tepsi", trayOnClose); bit(L"tepsi_goruldu", traySeen); bit(L"kisayol", hotkey); whole(L"genislik", winW); whole(L"yukseklik", winH);
+        for (int b = 0; b < BUSES; b++) { n.sec = L"cikis" + std::to_wstring(b + 1); BusParams& p = P.bus[b]; n.num(L"ses", p.gain, -60, 12); n.num(L"bas", p.bass, -12, 12); n.num(L"tiz", p.treble, -12, 12); n.bit(L"sessiz", p.mute); n.bit(L"mono", p.mono); }
+    }
+    void io(bool w) {
+        S f = file(); if (GetFileAttributesW(f.c_str()) == INVALID_FILE_ATTRIBUTES) if (FILE* o = _wfopen(f.c_str(), L"wb")) { fwrite("\xFF\xFE", 1, 2, o); fclose(o); } // UTF-16: sahne adlarında her harf saklansın
+        mixIo(w, f); Ini n{w, f, S()};
+        for (int i = 0; i < STRIPS; i++) { n.sec = L"giris" + std::to_wstring(i + 1); n.str(L"cihaz", inId[i]); }
+        for (int b = 0; b < BUSES; b++) { n.sec = L"cikis" + std::to_wstring(b + 1); n.str(L"cihaz", busId[b]); n.num(L"gecikme", P.bus[b].delay, 0, 500); if (w && !busId[b].empty()) { n.sec = L"gecikme"; n.num(busId[b].c_str(), P.bus[b].delay, 0, 500); } }
+        n.sec = L"genel"; n.bit(L"motor", power); n.bit(L"tam", full); n.bit(L"tepsi", trayOnClose); n.bit(L"tepsi_goruldu", traySeen); n.bit(L"kisayol", hotkey); n.str(L"sahne", scene); n.whole(L"genislik", winW); n.whole(L"yukseklik", winH);
     }
 };
