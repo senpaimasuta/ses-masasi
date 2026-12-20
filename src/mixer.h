@@ -14,7 +14,11 @@ struct StripParams {
     StripParams() { for (auto& r : route) r = false; }
 };
 struct BusParams { std::atomic<float> gain{0}, bass{0}, treble{0}, delay{0}; std::atomic<bool> mute{false}, mono{false}; };
-struct Params { StripParams strip[STRIPS]; BusParams bus[BUSES]; };
+struct Params {
+    StripParams strip[STRIPS]; BusParams bus[BUSES];
+    std::atomic<int> syncMask{-1};  // eşitleme: -1 kapalı, değilse yalnızca bit'i açık çıkışlar yalnızca bilgisayar sesini çalar
+    std::atomic<float> system{0};   // tam denetimde Windows ses düzeyi (dB); ses tuşları çalışmaya devam etsin diye
+};
 
 struct Source { // bir girişin yakalanan sesi
     Ring ring; std::atomic<int> rate{0}; std::atomic<uint32_t> epoch{0}; // epoch: kaynak yeniden açıldı
@@ -36,18 +40,22 @@ public:
     void process(Params& P, Source* src, float* out, int n, int64_t now) {
         std::fill(out, out + n * 2, 0.f); t.resize((size_t)n * 2);
         bool solo = false; for (auto& s : P.strip) solo |= s.solo;
-        BusParams* B = route < BUSES ? &P.bus[route] : nullptr; float duckAmt = P.strip[PC].duck, micPeak = 0;
+        BusParams* B = route < BUSES ? &P.bus[route] : nullptr; float duckAmt = P.strip[PC].duck, micPeak = 0; const int sync = P.syncMask;
         for (int i = 0; i < STRIPS; i++) {
             Strip& s = st[i]; StripParams& p = P.strip[i]; int rate = src[i].rate; uint32_t ep = src[i].epoch;
             if (!rate) { s.rd.reset(); s.gl = s.gr = 0; continue; }
             if (!s.rd || s.epoch != ep) { s.rd.reset(new Reader(rate, fs, chunkMs)); s.epoch = ep; }
-            bool audible = p.route[route] && !p.mute && (!solo || p.solo), side = i == MIC && duckAmt > 0.05f && !p.mute;
+            bool audible = sync >= 0 ? i == PC && (sync >> route & 1) : p.route[route] && !p.mute && (!solo || p.solo), side = sync < 0 && i == MIC && duckAmt > 0.05f && !p.mute;
             if (!audible && !side && s.gl + s.gr < 1e-5f) { s.gl = s.gr = 0; s.rd->rest(); continue; }
             s.rd->process(src[i].ring, t.data(), n, B ? B->delay.load() : 0.f, now);
-            if (p.mono) for (int k = 0; k < n; k++) t[k*2] = t[k*2+1] = (t[k*2] + t[k*2+1]) * .5f;
-            s.gate.process(t.data(), n, p.gate); s.lo.process(t.data(), n, p.bass); s.mid.process(t.data(), n, p.mid); s.hi.process(t.data(), n, p.treble); s.comp.process(t.data(), n, p.comp);
+            if (sync < 0) {
+                if (p.mono) for (int k = 0; k < n; k++) t[k*2] = t[k*2+1] = (t[k*2] + t[k*2+1]) * .5f;
+                s.gate.process(t.data(), n, p.gate); s.lo.process(t.data(), n, p.bass); s.mid.process(t.data(), n, p.mid); s.hi.process(t.data(), n, p.treble); s.comp.process(t.data(), n, p.comp);
+            }
             if (side) for (int k = 0; k < n * 2; k++) micPeak = std::max(micPeak, std::fabs(t[k]));
-            float a = audible ? dbToLin(p.gain) : 0.f, pan = p.pan, L = a * std::min(1.f, 1.f - pan), R = a * std::min(1.f, 1.f + pan), d0 = 1, d1 = 1;
+            float a = !audible ? 0.f : sync >= 0 ? 1.f : dbToLin(p.gain), pan = sync >= 0 ? 0.f : p.pan.load();
+            if (i == PC && B) a *= dbToLin(P.system);
+            float L = a * std::min(1.f, 1.f - pan), R = a * std::min(1.f, 1.f + pan), d0 = 1, d1 = 1;
             if (i == PC) { // mikrofonda konuşma varken kısılır
                 float want = micPeak > 0.02f ? dbToLin(-duckAmt) : 1.f; d0 = duck; duck += (want - duck) * std::min(1.f, n / (fs * (want < duck ? 0.04f : 0.6f))); d1 = duck;
             }

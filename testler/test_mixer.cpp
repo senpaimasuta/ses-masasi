@@ -45,5 +45,12 @@ int main() {
       Rig r(48000); r.P.strip[PC].route[0] = true; r.sig = [](int i, double t) { return i == PC && fmod(t, 1) < .001 ? .5f : 0; }; r.run(2);
       auto when = [&] { double t0 = r.tD; auto o = r.run(1); for (size_t i = 0; i < o.size(); i += 2) if (fabsf(o[i]) > .2f) return fmod(t0 + i / 96000.0, 1) * 1000; return -1.0; }; double x = when(); r.P.bus[0].delay = 12; double y = when(); check("Calarken 12 ms geciktirme hemen islenir (ms)", fabs(y - x - 12) < .5, y - x);
       r.P.bus[0].delay = 2; y = when(); check("Calarken gecikmeyi azaltma (ms)", fabs(y - x - 2) < .5, y - x); }
+    { // Esitleme: yalniz bilgisayar sesi, yalniz secilen cikislarda, fader ve EQ'dan bagimsiz
+      Rig r(48000); r.sig = [](int i, double t) { return i == PC ? .25f * sn(1000, t) : i == MIC ? .25f * sn(500, t) : 0; }; r.P.strip[MIC].route[0] = true; r.P.strip[PC].gain = -60; r.P.strip[PC].mid = 12; r.P.strip[PC].mute = true; r.P.syncMask = 1; auto o = r.run(2);
+      check("Esitlemede bilgisayar sesi birebir gelir (dB)", fabs(db(amp(o, 1000, 48000, 48000)) + 12.04) < .05, db(amp(o, 1000, 48000, 48000))); check("Esitlemede mikrofon duyulmaz (dB)", db(amp(o, 500, 48000, 48000)) < -80, db(amp(o, 500, 48000, 48000)));
+      r.P.syncMask = 2; r.run(.5); o = r.run(1); check("Secilmeyen cikis susar (dB)", db(amp(o, 1000, 48000, 0)) < -80, db(amp(o, 1000, 48000, 0))); }
+    { // Windows ses duzeyi yalniz bilgisayar sesini kisar, kayda islemez
+      for (int route : {0, (int)REC}) { Rig r(48000, route); r.sig = [](int i, double t) { return i == PC ? .25f * sn(1000, t) : i == MIC ? .25f * sn(500, t) : 0; }; r.P.strip[PC].route[route] = r.P.strip[MIC].route[route] = true; r.P.system = -20; auto o = r.run(2); float a = db(amp(o, 1000, 48000, 48000)), want = route == REC ? -12.04f : -32.04f;
+        check(route == REC ? "Windows sesi kaydi etkilemez (dB)" : "Windows sesi -20 dB bilgisayari kisar (dB)", fabs(a - want) < .05, a); check("  mikrofon ayni kalir (dB)", fabs(db(amp(o, 500, 48000, 48000)) + 12.04) < .05, db(amp(o, 500, 48000, 48000))); } }
     printf(bad ? "\n%d test basarisiz\n" : "\nButun testler gecti\n", bad); return bad;
 }
