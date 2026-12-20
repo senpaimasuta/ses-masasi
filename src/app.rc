@@ -15,13 +15,13 @@ BEGIN
  PUSHBUTTON "Vazgeç", 2, 150, 50, 50, 15
 END
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 1,2,0,0
-PRODUCTVERSION 1,2,0,0
+FILEVERSION 1,3,0,0
+PRODUCTVERSION 1,3,0,0
 BEGIN
  BLOCK "StringFileInfo" BEGIN BLOCK "041F04B0" BEGIN
   VALUE "FileDescription", "Ses Masası"
   VALUE "ProductName", "Ses Masası"
-  VALUE "FileVersion", "1.2.0"
+  VALUE "FileVersion", "1.3.0"
   VALUE "OriginalFilename", "SesMasasi.exe"
  END END
  BLOCK "VarFileInfo" BEGIN VALUE "Translation", 0x41F, 1200 END

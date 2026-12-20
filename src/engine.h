@@ -9,6 +9,7 @@
 #include <string>
 #include <thread>
 #include "mixer.h"
+#include "apps.h"
 
 template <class T> struct Com {
     T* p = nullptr;
@@ -104,6 +105,7 @@ public:
     void launch() { ev = CreateEventW(nullptr, FALSE, FALSE, nullptr); th = std::thread([this] { loop(); }); }
     void set(const std::wstring& d) { { std::lock_guard<std::mutex> g(m); if (id == d) return; id = d; } restart(); }
     void restart() { gen++; SetEvent(ev); }
+    void wake() { SetEvent(ev); }
     void quit() { if (!th.joinable()) return; stop = true; restart(); th.join(); }
 protected:
     virtual HRESULT run(const std::wstring& dev, uint32_t g) = 0;
@@ -168,7 +170,7 @@ private:
             while (SUCCEEDED(h = cap->GetNextPacketSize(&k)) && k) {
                 BYTE* p; DWORD fl; h = cap->GetBuffer(&p, &k, &fl, nullptr, nullptr); if (FAILED(h)) return h; if (h == AUDCLNT_S_BUFFER_EMPTY) break;
                 if (fl & AUDCLNT_BUFFERFLAGS_SILENT) src.ring.write(nullptr, k, nowNs());
-                else { t.resize((size_t)k * 2); f.toStereo(p, k, t.data()); src.ring.write(t.data(), k, nowNs()); float pk[2] = {0, 0}; for (UINT32 i = 0; i < k * 2; i++) pk[i & 1] = std::max(pk[i & 1], std::fabs(t[i])); if (probe == Asked && probeEnd && std::max(pk[0], pk[1]) > 3e-4f) { probe = Passed; probeEnd = 0; } holdPeak(src.peak[0], pk[0]); holdPeak(src.peak[1], pk[1]); }
+                else { t.resize((size_t)k * 2); f.toStereo(p, k, t.data()); src.ring.write(t.data(), k, nowNs()); float pk[2] = {0, 0}; for (UINT32 i = 0; i < k * 2; i++) pk[i & 1] = std::max(pk[i & 1], std::fabs(t[i])); if (probe == Asked && probeEnd && std::max(pk[0], pk[1]) > 3e-4f) { probe = Passed; probeEnd = 0; } holdPeak(src, pk); }
                 cap->ReleaseBuffer(k);
             }
             if (FAILED(h)) return h;
@@ -176,6 +178,84 @@ private:
         return S_OK;
     }
     Source& src; bool loopback;
+};
+
+// Bir grup sürecin sesini yakalayıp tek kaynakta toplar (Windows 10 2004 ve sonrası). Süreç listesi akış kesilmeden değişir.
+class ProcessNode : public Node {
+public:
+    std::atomic<bool> ready{false}; // istenen bütün süreçler yakalanıyor
+    ProcessNode(Source& s) : src(s) {}
+    void follow(const std::vector<unsigned>& v) {
+        { std::lock_guard<std::mutex> g(lm); if (v == list) return; list = v; version++; ready = false; } Node::set(v.empty() ? L"" : L"grup"); wake();
+    }
+protected:
+    HRESULT run(const std::wstring&, uint32_t g) override { HRESULT h = gather(g); src.rate = 0; ready = false; return h; }
+private:
+    struct Tap { // tek bir sürecin yakalaması; açılış Windows tarafında ayrı bir iş parçacığında tamamlanır
+        struct Done : IActivateAudioInterfaceCompletionHandler, IAgileObject {
+            struct { int type; DWORD pid; int mode; } what; // AUDIOCLIENT_ACTIVATION_PARAMS; açılış bitene dek yaşamalı
+            std::atomic<ULONG> refs{1}; HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            virtual ~Done() { CloseHandle(ev); }
+            ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+            ULONG STDMETHODCALLTYPE Release() override { ULONG r = --refs; if (!r) delete this; return r; }
+            HRESULT STDMETHODCALLTYPE QueryInterface(REFIID i, void** p) override {
+                if (i == __uuidof(IUnknown) || i == __uuidof(IActivateAudioInterfaceCompletionHandler)) *p = static_cast<IActivateAudioInterfaceCompletionHandler*>(this); else if (i == __uuidof(IAgileObject)) *p = static_cast<IAgileObject*>(this); else { *p = nullptr; return E_NOINTERFACE; } AddRef(); return S_OK; }
+            HRESULT STDMETHODCALLTYPE ActivateCompleted(IActivateAudioInterfaceAsyncOperation*) override { SetEvent(ev); return S_OK; }
+        };
+        unsigned pid = 0; Done* done = nullptr; Com<IActivateAudioInterfaceAsyncOperation> op; Com<IAudioClient> client; Com<IAudioCaptureClient> cap; HRESULT error = S_OK; bool live = false; int64_t born = nowNs(), retryAt = 0;
+#ifdef WINE_TEST // Wine süreç yakalamayı desteklemez: her süreç, numarası kadar Hz'lik bir ses çalar
+        int64_t at = 0; uint64_t ph = 0;
+#endif
+        ~Tap() { if (client) client->Stop(); if (done) done->Release(); }
+        void begin() {
+            typedef HRESULT(WINAPI * Fn)(LPCWSTR, REFIID, PROPVARIANT*, IActivateAudioInterfaceCompletionHandler*, IActivateAudioInterfaceAsyncOperation**);
+            static Fn fn = (Fn)(void*)GetProcAddress(LoadLibraryW(L"Mmdevapi.dll"), "ActivateAudioInterfaceAsync"); born = nowNs();
+#ifdef WINE_TEST
+            if (pid == 13) { error = E_NOTIMPL; return; } live = true; at = nowNs(); return; // 13 açılmaz, 14 hep susar
+#endif
+            if (!fn) { error = E_NOTIMPL; return; }
+            if (done) done->Release(); done = new Done; done->what = {1, pid, 0}; // süreç yakalama, alt süreçler dahil
+            PROPVARIANT v; PropVariantInit(&v); v.vt = VT_BLOB; v.blob.cbSize = sizeof done->what; v.blob.pBlobData = (BYTE*)&done->what;
+            error = fn(L"VAD\\Process_Loopback", __uuidof(IAudioClient), &v, done, &op);
+        }
+        void finish(HANDLE ev) { // açılış bittiyse akışı başlatır
+            if (live || FAILED(error) || !done || WaitForSingleObject(done->ev, 0) != WAIT_OBJECT_0) { if (!live && SUCCEEDED(error) && nowNs() - born > 3000000000LL) error = HRESULT_FROM_WIN32(ERROR_TIMEOUT); return; }
+            HRESULT r = E_FAIL; Com<IUnknown> u; error = op->GetActivateResult(&r, &u); if (SUCCEEDED(error)) error = r; if (SUCCEEDED(error)) error = u->QueryInterface(__uuidof(IAudioClient), (void**)&client); if (FAILED(error)) return;
+            WAVEFORMATEXTENSIBLE w = {}; w.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE; w.Format.nChannels = 2; w.Format.nSamplesPerSec = 48000; w.Format.wBitsPerSample = 32; w.Format.nBlockAlign = 8; w.Format.nAvgBytesPerSec = 384000; w.Format.cbSize = 22; w.Samples.wValidBitsPerSample = 32; w.dwChannelMask = 3;
+            static const GUID flt = {3, 0, 0x10, {0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71}}; w.SubFormat = flt;
+            error = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 2000000, 0, &w.Format, nullptr); if (SUCCEEDED(error)) error = client->SetEventHandle(ev);
+            if (SUCCEEDED(error)) error = client->GetService(__uuidof(IAudioCaptureClient), (void**)&cap); if (SUCCEEDED(error)) error = client->Start(); live = SUCCEEDED(error);
+        }
+        HRESULT drain(Blend& b, std::vector<float>& t) {
+#ifdef WINE_TEST
+            while (nowNs() - at > 10000000) { at += 10000000; t.resize(960); for (int i = 0; i < 480; i++, ph++) t[i*2] = t[i*2+1] = (float)((pid == 14 ? 0 : .1) * std::sin(6.283185307 * pid * (ph % 48000) / 48000.0)); b.push(pid, t.data(), 480, nowNs()); } return S_OK;
+#endif
+            UINT32 k = 0; HRESULT h;
+            while (SUCCEEDED(h = cap->GetNextPacketSize(&k)) && k) { BYTE* p; DWORD fl; h = cap->GetBuffer(&p, &k, &fl, nullptr, nullptr); if (FAILED(h)) return h; if (h == AUDCLNT_S_BUFFER_EMPTY) break; b.push(pid, fl & AUDCLNT_BUFFERFLAGS_SILENT ? nullptr : (const float*)p, (int)k, nowNs()); cap->ReleaseBuffer(k); }
+            return h;
+        }
+    };
+    HRESULT gather(uint32_t g) {
+        std::vector<std::unique_ptr<Tap>> taps; Blend blend; std::vector<float> t, o; uint32_t have = ~0u; bool open = false;
+        while (alive(g)) {
+            WaitForSingleObject(ev, 4); int64_t now = nowNs(); uint32_t ver; std::vector<unsigned> want; { std::lock_guard<std::mutex> l(lm); ver = version; if (ver != have) want = list; }
+            if (ver != have) {
+                have = ver; for (size_t i = taps.size(); i-- > 0;) if (std::find(want.begin(), want.end(), taps[i]->pid) == want.end()) { blend.drop(taps[i]->pid); taps.erase(taps.begin() + i); }
+                for (unsigned pid : want) if (std::none_of(taps.begin(), taps.end(), [&](const std::unique_ptr<Tap>& q) { return q->pid == pid; })) { taps.emplace_back(new Tap); taps.back()->pid = pid; taps.back()->begin(); }
+            }
+            size_t live = 0; HRESULT bad = S_OK;
+            for (auto& q : taps) {
+                if (!q->live) q->finish(ev); if (q->live) { HRESULT h = q->drain(blend, t); if (FAILED(h)) { q->live = false; q->error = h; } }
+                if (FAILED(q->error)) { bad = q->error; if (!q->retryAt) { q->retryAt = now + 1000000000; blend.drop(q->pid); } else if (now > q->retryAt) { unsigned pid = q->pid; q.reset(new Tap); q->pid = pid; q->begin(); } }
+                live += q->live;
+            }
+            if (live && !open) { open = true; src.epoch++; src.rate = 48000; state = State::Live; }
+            error = bad; { std::lock_guard<std::mutex> l(lm); ready = ver == version && live == taps.size() && live > 0; } if (!live && FAILED(bad)) return bad; if (!open) continue;
+            while (int n = blend.pull(o, now)) { src.ring.write(o.data(), n, now); float pk[2] = {0, 0}; for (int i = 0; i < n * 2; i++) pk[i & 1] = std::max(pk[i & 1], std::fabs(o[i])); holdPeak(src, pk); }
+        }
+        return S_OK;
+    }
+    Source& src; std::mutex lm; std::vector<unsigned> list; uint32_t version = 0;
 };
 
 class OutputNode : public Node {

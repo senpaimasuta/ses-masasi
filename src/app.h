@@ -2,6 +2,7 @@
 #pragma once
 #include "engine.h"
 #include "control.h"
+#include <audiopolicy.h>
 #include <endpointvolume.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <shlobj.h>
@@ -45,23 +46,76 @@ inline bool voicemeeterOpen() {
     CloseHandle(h); return on;
 }
 }
+// Çalışan süreçler ve bir çıkışta ses çalan uygulamalar
+class Programs {
+    std::map<unsigned, Proc> known;
+#ifdef WINE_TEST // testte sahte süreçler: her satırda numara, üst süreç, ad, ses çalıyor mu
+    template <class F> static void fake(F f) { if (FILE* i = _wfopen(L"C:\\surecler.txt", L"r")) { unsigned a, b; int c; wchar_t n[100]; while (fwscanf(i, L"%u %u %99ls %d", &a, &b, n, &c) == 4) f(a, b, n, c); fclose(i); } }
+#endif
+public:
+    static bool supported() { // süreç başına yakalama Windows 10 2004 ile geldi
+#ifdef WINE_TEST
+        return true;
+#endif
+        typedef LONG(WINAPI * Fn)(OSVERSIONINFOW*); OSVERSIONINFOW v{}; v.dwOSVersionInfoSize = sizeof v; Fn f = (Fn)(void*)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion"); return f && !f(&v) && v.dwBuildNumber >= 19041;
+    }
+    std::vector<Proc> list() {
+        std::vector<Proc> v;
+#ifdef WINE_TEST
+        fake([&](unsigned a, unsigned b, const wchar_t* n, int) { v.push_back({a, b, 0, n}); }); v.push_back({(unsigned)GetCurrentProcessId(), 1, 0, L"sesmasasi.exe"}); return v;
+#endif
+        HANDLE h = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0); if (h == INVALID_HANDLE_VALUE) return v; std::map<unsigned, Proc> now; PROCESSENTRY32W e; e.dwSize = sizeof e;
+        for (BOOL k = Process32FirstW(h, &e); k; k = Process32NextW(h, &e)) {
+            Proc p{(unsigned)e.th32ProcessID, (unsigned)e.th32ParentProcessID, 0, lowerAscii(e.szExeFile)}; auto old = known.find(p.pid);
+            if (old != known.end() && old->second.parent == p.parent && old->second.exe == p.exe) p.born = old->second.born;
+            else if (HANDLE q = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, p.pid)) { FILETIME c, x, y, z; if (GetProcessTimes(q, &c, &x, &y, &z)) p.born = (uint64_t)c.dwHighDateTime << 32 | c.dwLowDateTime; CloseHandle(q); }
+            now[p.pid] = p; v.push_back(p);
+        }
+        CloseHandle(h); known.swap(now); return v;
+    }
+    static std::vector<unsigned> sounds(IMMDeviceEnumerator* en, const S& device) {
+        std::vector<unsigned> v;
+#ifdef WINE_TEST
+        fake([&](unsigned a, unsigned, const wchar_t*, int on) { if (on) v.push_back(a); }); return v;
+#endif
+        Com<IMMDevice> d; Com<IAudioSessionManager2> m; Com<IAudioSessionEnumerator> e; int n = 0;
+        if (FAILED(en->GetDevice(device.c_str(), &d)) || FAILED(d->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, (void**)&m)) || FAILED(m->GetSessionEnumerator(&e)) || FAILED(e->GetCount(&n))) return v;
+        for (int i = 0; i < n; i++) {
+            Com<IAudioSessionControl> c; Com<IAudioSessionControl2> c2; AudioSessionState st; DWORD pid = 0; if (FAILED(e->GetSession(i, &c)) || FAILED(c->GetState(&st)) || st == AudioSessionStateExpired || FAILED(c->QueryInterface(__uuidof(IAudioSessionControl2), (void**)&c2)) || c2->IsSystemSoundsSession() == S_OK || FAILED(c2->GetProcessId(&pid)) || !pid) continue;
+            v.push_back((unsigned)pid);
+        }
+        return v;
+    }
+    static S title(unsigned pid, const S& exe) { // "Discord" gibi okunur ad, yoksa dosya adı
+        S r; wchar_t path[600]; DWORD n = 600;
+#ifndef WINE_TEST
+        if (HANDLE q = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+            if (QueryFullProcessImageNameW(q, 0, path, &n)) { DWORD z, size = GetFileVersionInfoSizeW(path, &z); std::vector<BYTE> b(size); struct { WORD lang, page; }* tr; UINT len; wchar_t* t; wchar_t key[80];
+                if (size && GetFileVersionInfoW(path, 0, size, b.data()) && VerQueryValueW(b.data(), L"\\VarFileInfo\\Translation", (void**)&tr, &len) && len >= 4) { swprintf(key, 80, L"\\StringFileInfo\\%04x%04x\\FileDescription", tr->lang, tr->page); if (VerQueryValueW(b.data(), key, (void**)&t, &len) && len) r = cleanName(t); } }
+            CloseHandle(q); }
+#endif
+        (void)path; (void)n; if (r.empty()) { r = exe.size() > 4 && exe.compare(exe.size() - 4, 4, L".exe") == 0 ? exe.substr(0, exe.size() - 4) : exe; if (!r.empty()) r[0] = (wchar_t)(size_t)CharUpperW((LPWSTR)(size_t)r[0]); } return r;
+    }
+};
 struct Device { S id, name, kind; S full() const { return kind.empty() || kind == name ? name : name + L"  (" + kind + L")"; } };
 
 class App {
 public:
-    Params P; Source src[STRIPS]; InputNode in[STRIPS] = {{src[MIC], false}, {src[AUX], false}, {src[PC], true}};
+    Params P; Source src[SOURCES]; InputNode in[APP] = {{src[MIC], false}, {src[AUX], false}, {src[PC], true}};
     OutputNode out[BUSES] = {{P, src, 0}, {P, src, 1}, {P, src, 2}, {P, src, 3}}; Recorder rec;
-    std::vector<Device> outs, ins; S defOut, inId[STRIPS], busId[BUSES]; // inId[PC] boşsa Windows ana çıkışı izlenir
+    ProcessNode appIn[APPS] = {{src[APP]}, {src[APP + 1]}, {src[APP + 2]}}, rest{src[REST]}; Programs programs; S appExe[APPS], appName[APPS]; bool appOpen[APPS] = {}; // ayrı kanalı olan uygulamalar
+    enum Split { Off, Opening, Working, Trapped, Broken } split = Off; S trappedBy;
+    std::vector<Device> outs, ins; S defOut, inId[APP], busId[BUSES]; // inId[PC] boşsa Windows ana çıkışı izlenir
     Com<IAudioEndpointVolume> vol[BUSES]; bool direct[BUSES] = {}; bool power = true, full = false, trayOnClose = true, hotkey = false, traySeen = false; int winW = 0, winH = 0, theme = 0; // theme 0: Windows ile aynı, 1: açık, 2: koyu
     Com<IMMDeviceEnumerator> en; S scene; // son seçilen sahne
     DefaultGuard guard{guardOps()};      // tam denetim: full istek, guard.active() gerçek durum
 
     bool init() {
         if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void**)&en))) return false;
-        for (auto& n : in) n.launch(); for (auto& n : out) n.launch();
+        for (auto& n : in) n.launch(); for (auto& n : appIn) n.launch(); rest.launch(); for (auto& n : out) n.launch();
         list(); load(); healOutput(); if (full && power) enterFull(); apply(); return true;
     }
-    void shutdown() { rec.stop(); leaveFull(); for (auto& n : in) n.quit(); for (auto& n : out) n.quit(); save(); }
+    void shutdown() { rec.stop(); leaveFull(); for (auto& n : in) n.quit(); for (auto& n : appIn) n.quit(); rest.quit(); for (auto& n : out) n.quit(); save(); }
     void list() {
         outs = enumerate(eRender); ins = enumerate(eCapture); defOut = output::get(en.p, 0);
     }
@@ -70,7 +124,7 @@ public:
     // Ayarları motora uygular. Bilgisayar sesinin alındığı cihaz aynı zamanda bir çıkışsa oraya yeniden çalmayız (yankı olur).
     void apply() {
         S pc = pcSource();
-        for (int i = 0; i < STRIPS; i++) { S id = i == PC ? pc : inId[i]; in[i].set(power && find(i == PC ? outs : ins, id) ? id : L""); }
+        for (int i = 0; i < APP; i++) { S id = i == PC ? pc : inId[i]; in[i].set(power && find(i == PC ? outs : ins, id) ? id : L""); }
         for (int b = 0; b < BUSES; b++) {
             direct[b] = !busId[b].empty() && busId[b] == pc; bool here = find(outs, busId[b]);
             out[b].set(power && here && !direct[b] ? busId[b] : L""); vol[b].reset();
@@ -94,10 +148,10 @@ public:
         for (int b = 0; b < BUSES && slot < 0; b++) if (busId[b] == real) slot = b;
         for (int b = 0; b < BUSES && slot < 0; b++) if (busId[b].empty()) pickBus(slot = b, real);
         if (slot >= 0) { P.strip[PC].route[slot] = true; P.bus[slot].mute = false; if (P.bus[slot].gain <= -60) P.bus[slot].gain = 0; } // eski ana çıkış susmasın
-        openSystemVolume(true); list(); apply(); in[PC].probe = InputNode::Asked; deadline = GetTickCount() + 6000; return Done;
+        split = Off; openSystemVolume(true); list(); apply(); in[PC].probe = InputNode::Asked; deadline = GetTickCount() + 6000; return Done;
     }
     bool leaveFull() {
-        deadline = 0; in[PC].probe = InputNode::Idle; P.system = 0; if (!guard.active()) return true;
+        deadline = 0; in[PC].probe = InputNode::Idle; P.system = 0; stopApps(); if (!guard.active()) return true;
         if (sysVol) { sysVol->SetMasterVolumeLevelScalar(oldLevel, nullptr); sysVol->SetMute(oldMute, nullptr); sysVol.reset(); }
         bool ok = guard.leave(); list(); apply(); return ok;
     }
@@ -122,6 +176,37 @@ public:
     }
     int systemPercent = 100;
 
+    // ---- Uygulama kanalları: seçilen uygulamalar ve kalan sesler ayrı ayrı yakalanır. Yakalama hazır olana dek ya da
+    // bozulursa bilgisayar sesi eskisi gibi tek parça çalar, yani ses hiç kesilmez.
+    Node& node(int p) { return p < APP ? (Node&)in[p] : p < STRIPS ? (Node&)appIn[p - APP] : (Node&)out[p - STRIPS]; }
+    bool shown(int strip) const { return strip < APP || !appExe[strip - APP].empty(); }
+    int freeRow() const { for (int k = 0; k < APPS; k++) if (appExe[k].empty()) return k; return -1; }
+    struct Choice { S exe, name; };
+    std::vector<Choice> playing() { // şu an ses oturumu açık olan uygulamalar
+        std::vector<Choice> v; auto procs = programs.list(); for (unsigned sound : Programs::sounds(en.p, pcSource())) { S e = ownerExe(procs, sound); if (e.empty() || e == L"explorer.exe" || sound == GetCurrentProcessId() || std::any_of(v.begin(), v.end(), [&](const Choice& c) { return c.exe == e; })) continue;
+            unsigned pid = sound; for (auto& p : procs) if (p.exe == e) { pid = p.pid; break; } v.push_back({e, Programs::title(pid, e)}); }
+        std::sort(v.begin(), v.end(), [](const Choice& a, const Choice& b) { return lstrcmpiW(a.name.c_str(), b.name.c_str()) < 0; }); return v;
+    }
+    void setApp(int k, const Choice& c) { // boş seçim satırı kaldırır. Ayarlar uygulamayla birlikte hatırlanır, ilk kez eklenen Bilgisayar'ın ayarlarıyla başlar.
+        save(); stopApps(); split = Off; appExe[k] = c.exe; appName[k] = c.name; StripParams &p = P.strip[APP + k], &q = P.strip[PC];
+        if (!c.exe.empty()) { p.gain = q.gain.load(); p.bass = q.bass.load(); p.mid = q.mid.load(); p.treble = q.treble.load(); p.comp = q.comp.load(); p.pan = q.pan.load(); p.duck = q.duck.load(); p.mute = q.mute.load(); p.mono = q.mono.load(); p.solo = q.solo.load(); for (int r = 0; r < ROUTES; r++) p.route[r] = q.route[r].load(); stripIo(false, file(), APP + k); }
+        save(); pollApps();
+    }
+    void stopApps() { P.apps = false; for (auto& n : appIn) n.follow({}); rest.follow({}); for (bool& b : appOpen) b = false; since = quiet = 0; if (split != Broken) split = Off; }
+    void pollApps() { // saniyede birkaç kez: açılan ve kapanan uygulamaları izler
+        std::vector<S> exes(appExe, appExe + APPS); bool any = false; for (auto& e : exes) any |= !e.empty(); if (!any || !power || !guard.active() || deadline || split == Broken) { if (P.apps || split != Broken) stopApps(); return; }
+        auto procs = programs.list(); CapturePlan plan = planCapture(procs, GetCurrentProcessId(), Programs::sounds(en.p, guard.record().virt), exes); if (!plan.trapped.empty()) { stopApps(); split = Trapped; trappedBy = plan.trapped; return; } if (!plan.any) { stopApps(); return; }
+        bool ready = true; float parts = 0, whole = src[PC].loud.exchange(0); DWORD now = GetTickCount(); if (!now) now = 1;
+        for (int k = 0; k <= APPS; k++) {
+            ProcessNode& n = k < APPS ? appIn[k] : rest; auto& v = k < APPS ? plan.app[k] : plan.rest; n.follow(v); if (k < APPS) appOpen[k] = !v.empty(); if (v.empty()) continue;
+            ready &= n.ready; parts += src[k < APPS ? APP + k : REST].loud.exchange(0);
+        }
+        bool deaf = P.syncMask < 0 && missing(whole, parts); // ana çıkışta duyulan bir ses yakalanamıyor
+        if (ready) since = 0; else if (!since) since = now; if (!deaf) quiet = 0; else if (!quiet) quiet = now;
+        if ((since && now - since > 4000) || (quiet && now - quiet > 4000)) { stopApps(); split = Broken; return; }
+        if (ready && !deaf) P.apps = true; split = P.apps ? Working : Opening;
+    }
+
     // ---- Kulaklık başına hatırlanan gecikme
     void pickBus(int b, const S& id) { busId[b] = id; P.bus[b].delay = 0; if (!id.empty()) { wchar_t t[32]; GetPrivateProfileStringW(L"gecikme", id.c_str(), L"0", t, 32, file().c_str()); P.bus[b].delay = std::max(0.f, std::min(500.f, _wtoi(t) / 100.f)); } }
 
@@ -145,11 +230,11 @@ public:
 
     void save() { io(true); }
     void load() {
-        for (int i = 0; i < STRIPS; i++) { for (int r = 0; r < BUSES; r++) P.strip[i].route[r] = i == PC; P.strip[i].route[REC] = true; }
+        for (int i = 0; i < STRIPS; i++) { for (int r = 0; r < BUSES; r++) P.strip[i].route[r] = i >= PC; P.strip[i].route[REC] = true; }
         busId[0] = virtualDefault() ? S() : defOut; io(false); starterScenes();
     }
 private:
-    Com<IAudioEndpointVolume> sysVol; float oldLevel = 1; BOOL oldMute = FALSE; DWORD deadline = 0;
+    Com<IAudioEndpointVolume> sysVol; float oldLevel = 1; BOOL oldMute = FALSE; DWORD deadline = 0, since = 0, quiet = 0;
     bool virtualDefault() const { auto* d = find(outs, defOut); return d && virtualScore(d->name, d->kind); }
     static S file() { return folder(CSIDL_APPDATA, L"SesMasasi") + L"\\ayar.ini"; }
     DefaultGuard::Ops guardOps() {
@@ -202,13 +287,13 @@ private:
         template <class B> void bit(const S& k, B& v) { S s = v ? L"1" : L"0"; str(k, s); if (!w) v = s == L"1"; }
         void whole(const wchar_t* k, int& v) { S s = std::to_wstring(v); str(k, s); v = _wtoi(s.c_str()); }
     };
+    void stripIo(bool w, const S& f, int i) {
+        if (!shown(i)) return; Ini n{w, f, i < APP ? L"giris" + std::to_wstring(i + 1) : L"uygulama:" + appExe[i - APP]}; StripParams& p = P.strip[i];
+        n.num(L"ses", p.gain, -60, 12); n.num(L"bas", p.bass, -12, 12); n.num(L"orta", p.mid, -12, 12); n.num(L"tiz", p.treble, -12, 12); n.num(L"kapi", p.gate, 0, 10); n.num(L"sikistir", p.comp, 0, 10); n.num(L"denge", p.pan, -1, 1); n.num(L"kis", p.duck, 0, 30);
+        n.bit(L"sessiz", p.mute); n.bit(L"mono", p.mono); for (int r = 0; r < ROUTES; r++) n.bit(L"yol" + std::to_wstring(r + 1), p.route[r]);
+    }
     void mixIo(bool w, const S& f) { // sahnelerin de ayar dosyasının da ortak kısmı
-        Ini n{w, f, S()};
-        for (int i = 0; i < STRIPS; i++) {
-            n.sec = L"giris" + std::to_wstring(i + 1); StripParams& p = P.strip[i];
-            n.num(L"ses", p.gain, -60, 12); n.num(L"bas", p.bass, -12, 12); n.num(L"orta", p.mid, -12, 12); n.num(L"tiz", p.treble, -12, 12); n.num(L"kapi", p.gate, 0, 10); n.num(L"sikistir", p.comp, 0, 10); n.num(L"denge", p.pan, -1, 1); n.num(L"kis", p.duck, 0, 30);
-            n.bit(L"sessiz", p.mute); n.bit(L"mono", p.mono); for (int r = 0; r < ROUTES; r++) n.bit(L"yol" + std::to_wstring(r + 1), p.route[r]);
-        }
+        Ini n{w, f, S()}; for (int i = 0; i < STRIPS; i++) stripIo(w, f, i);
         for (int b = 0; b < BUSES; b++) { n.sec = L"cikis" + std::to_wstring(b + 1); BusParams& p = P.bus[b]; n.num(L"ses", p.gain, -60, 12); n.num(L"bas", p.bass, -12, 12); n.num(L"tiz", p.treble, -12, 12); n.bit(L"sessiz", p.mute); n.bit(L"mono", p.mono); }
     }
     static void wide(const S& f) { // dosya UTF-16 olsun ki sahne adlarında her harf saklansın; 1.0'ın dosyası bir kez çevrilir
@@ -219,8 +304,9 @@ private:
     }
     void io(bool w) {
         S f = file(); wide(f);
-        mixIo(w, f); Ini n{w, f, S()};
-        for (int i = 0; i < STRIPS; i++) { n.sec = L"giris" + std::to_wstring(i + 1); n.str(L"cihaz", inId[i]); }
+        Ini n{w, f, S()}; for (int k = 0; k < APPS; k++) { n.sec = L"giris" + std::to_wstring(APP + k + 1); n.str(L"uygulama", appExe[k]); n.str(L"ad", appName[k]); }
+        mixIo(w, f);
+        for (int i = 0; i < APP; i++) { n.sec = L"giris" + std::to_wstring(i + 1); n.str(L"cihaz", inId[i]); }
         for (int b = 0; b < BUSES; b++) { n.sec = L"cikis" + std::to_wstring(b + 1); n.str(L"cihaz", busId[b]); n.num(L"gecikme", P.bus[b].delay, 0, 500); if (w && !busId[b].empty()) { n.sec = L"gecikme"; n.num(busId[b].c_str(), P.bus[b].delay, 0, 500); } }
         n.sec = L"genel"; n.bit(L"motor", power); n.bit(L"tam", full); n.bit(L"tepsi", trayOnClose); n.bit(L"tepsi_goruldu", traySeen); n.bit(L"kisayol", hotkey); n.str(L"sahne", scene); n.whole(L"gorunum", theme); n.whole(L"pencere_en", winW); n.whole(L"pencere_boy", winH); if (theme < 0 || theme > 2) theme = 0;
     }

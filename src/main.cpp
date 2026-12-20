@@ -7,21 +7,22 @@
 #include <dwmapi.h>
 #include <shellapi.h>
 
-static const wchar_t *APP = L"Ses Masası", *VERSION = L"1.2.0", *CLS = L"SesMasasiPencere";
+static const wchar_t *TITLE = L"Ses Masası", *VERSION = L"1.3.0", *CLS = L"SesMasasiPencere";
 enum { WM_DEVICES = WM_APP + 1, WM_TRAY, T_METER = 1, T_DEVICES, HK_MIC = 1 };
 enum { ID_SHOW = 1, ID_POWER, ID_MIC, ID_REC, ID_EXIT, ID_AUTORUN, ID_TRAY, ID_HOTKEY, ID_FOLDER, ID_SOUND, ID_RESET, ID_CABLE,
-       ID_FULL, ID_SCENE, ID_SYNC, ID_SYNC_NEXT, ID_SYNC_CANCEL, ID_SYNC_STEP, ID_SETTINGS, ID_THEME, ID_TAB = 40, ID_DEV = 1000, ID_SCENES = 2000, ID_SCENES_DEL = 3000, ID_SCENE_SAVE = 4000, ID_SCENE_NEW }; // ID_SYNC_STEP: adım Control::def içinde; ID_THEME + 0..2: görünüm
+       ID_FULL, ID_SCENE, ID_SYNC, ID_SYNC_NEXT, ID_SYNC_CANCEL, ID_SYNC_STEP, ID_SETTINGS, ID_ADDAPP, ID_THEME, ID_TAB = 40, ID_DEV = 1000, ID_SCENES = 2000, ID_SCENES_DEL = 3000, ID_SCENE_SAVE = 4000, ID_SCENE_NEW, ID_APP_REMOVE = 5000, ID_APPS }; // ID_SYNC_STEP: adım Control::def içinde; ID_THEME + 0..2: görünüm
 
 // ---- Denetimler ve yerleşim. Ölçüler 1280 x 800'lük düzene göredir, pencere büyüdükçe alan genişler.
 const float MINW = 1280, MINH = 800, TOP = 64, SIDE = 336, SRCW = 392, CX = 432, HEAD = 150;
 static float VW = MINW, VH = MINH, MW, COLW, ROWH, SY; // MW: sağ panelin başladığı yer, COLW: çıkış sütunu, SY: kulaklık bölümünün üstü
 enum Kind { HFader, VFader, Slider, EqDot, Cell, Toggle, Mute, Pick, Button, Select };
 enum Region { R_TOP, R_ROW, R_HEAD = R_ROW + STRIPS, R_STRIP, R_LEFT = R_STRIP + BUSES, R_SIDE, REGIONS };
-const int N = STRIPS + BUSES, OWN_SYNC = 100; // own: 0..2 giriş, 3..6 çıkış
+const int N = STRIPS + BUSES, OWN_SYNC = 100; // own: önce girişler ve uygulamalar, sonra çıkışlar
 struct Control {
     Kind kind; int region, own; RectF r; const wchar_t *label, *help; std::atomic<float>* v; float lo, hi, def; const wchar_t* unit; std::atomic<bool>* b; int id; // id: yol numarası ya da düğme komutu, -1: sustur
 };
-static App* A; static HWND W; static std::vector<Control> C; static unsigned dirty = ~0u; static std::vector<S> tabs; static int sel = MIC;
+static App* A; static HWND W; static std::vector<Control> C; static unsigned dirty = ~0u; static std::vector<S> tabs; static std::vector<int> rows; // rows: görünen kaynaklar, yukarıdan aşağıya
+ static int sel = MIC;
 static int hover = -1, drag = -1, focus = -1; static bool keys = false; static float dragPos, dragY, dragX; static S notice; static DWORD noticeUntil = 0;
 static float sc = 1; static HDC layer[2]; static HBITMAP bmp[2]; static int lw = 0, lh = 0;
 static struct Meter { float l = -60, r = -60, hold = -60; int wait = 0; } meter[N];
@@ -46,13 +47,16 @@ static void command(int id);
 static float taper(float db) { return db <= -60 ? 0.f : std::pow((std::min(db, 12.f) + 60) / 72, 1.5f); }
 static float untaper(float p) { return p <= 0.002f ? -60.f : 72 * std::pow(p, 1 / 1.5f) - 60; }
 static float colX(int b) { return CX + b * (COLW + 8); }
-static const wchar_t* NAMES[N] = {L"Mikrofon", L"Ek giriş", L"Bilgisayar", L"A1", L"A2", L"A3", L"A4"};
+static S nameOf(int p) { static const wchar_t *in[] = {L"Mikrofon", L"Ek giriş", L"Bilgisayar"}, *out[] = {L"A1", L"A2", L"A3", L"A4"}; return p < APP ? in[p] : p < STRIPS ? A->appName[p - APP] : out[p - STRIPS]; }
+static float rowY(int strip) { auto i = std::find(rows.begin(), rows.end(), strip); return i == rows.end() ? -1 : HEAD + (i - rows.begin()) * ROWH; }
+static float rowBox() { return std::min(82.f, ROWH - 8); }
 
 static void loadTabs() { // en çok dört sahne sekme olur, seçili olan hep görünür; kalanı menüde
     tabs = App::scenes(); auto at = std::find(tabs.begin(), tabs.end(), A->scene); if (at != tabs.end() && at - tabs.begin() > 3) std::iter_swap(tabs.begin() + 3, at); if (tabs.size() > 4) tabs.resize(4);
 }
 static void build() {
-    C.clear(); MW = VW - SIDE; COLW = (MW - 24 - CX - 24) / 4; ROWH = std::min(126.f, 102 + (VH - MINH) * .12f); SY = HEAD + 3 * ROWH + 16;
+    C.clear(); MW = VW - SIDE; COLW = (MW - 24 - CX - 24) / 4; rows.clear(); for (int i = 0; i < STRIPS; i++) if (A->shown(i)) rows.push_back(i); if (sel >= APP && sel < STRIPS && !A->shown(sel)) sel = PC;
+    static const float base[] = {102, 84, 72, 64}; ROWH = base[rows.size() - APP] + std::min(24.f, (VH - MINH) * .36f / rows.size()); SY = HEAD + rows.size() * ROWH + 16;
     auto add = [](Kind k, int region, int own, float x, float y, float w, float h, const wchar_t* l, const wchar_t* help) -> Control& { C.push_back({k, region, own, RectF(x, y, w, h), l, help, nullptr, 0, 0, 0, L"", nullptr, 0}); return C.back(); };
     auto val = [](Control& c, std::atomic<float>& v, float lo, float hi, const wchar_t* unit) { c.v = &v; c.lo = lo; c.hi = hi; c.unit = unit; };
     // Üst çubuk
@@ -62,12 +66,13 @@ static void build() {
     add(Button, R_TOP, -1, VW - 24 - 34 - 12 - 152, 12, 152, 40, L"Kaydı başlat", L"\"Kayda ekle\" açık olan kaynakları Müzik > Ses Masası klasörüne WAV olarak kaydeder.").id = ID_REC;
     add(Button, R_TOP, -1, VW - 24 - 34 - 12 - 152 - 24 - 142, 10, 142, 44, L"Tam denetim", L"Açıkken bütün kulaklıklar mikserden geçer. Kapatınca Windows'un ana çıkışı eski haline döner.").id = ID_FULL;
     // Kaynaklar ve yollar
-    for (int i = 0; i < STRIPS; i++) {
-        StripParams& p = A->P.strip[i]; float y = HEAD + i * ROWH, cy = y + ROWH / 2;
+    if (A->freeRow() >= 0) add(Button, R_HEAD, -1, 284, 104, 132, 34, L"Uygulama ekle", L"Oyun, Discord ya da müzik için ayrı bir satır açar. Her birinin sesi ve kulaklıkları ayrı olur.").id = ID_ADDAPP;
+    for (int i : rows) {
+        StripParams& p = A->P.strip[i]; float y = rowY(i), cy = y + ROWH / 2;
         for (int b = 0; b < BUSES; b++) { Control& c = add(Cell, R_ROW + i, i, colX(b), cy - ROWH * .32f, COLW, ROWH * .64f, L"", L"İşaretliyse bu ses o kulaklığa gider."); c.b = &p.route[b]; c.id = b + 1; }
         val(add(HFader, R_ROW + i, i, 180, cy - 24, 178, 36, L"Ses", L"Ses düzeyi. Çift tık 0 dB yapar, Shift ile ince ayar."), p.gain, -60, 12, L"dB");
         Control& m = add(Mute, R_ROW + i, i, 366, cy - 22, 42, 44, L"", L"Bu sesi bütün kulaklıklarda ve kayıtta susturur."); m.b = &p.mute; m.id = -1;
-        add(Select, R_ROW + i, i, 24, cy - 41, SRCW, 82, L"", L"Ayarlarını sağda açar.");
+        add(Select, R_ROW + i, i, 24, cy - rowBox() / 2, SRCW, rowBox(), L"", L"Ayarlarını sağda açar.");
     }
     // Kulaklıklar
     float fh = VH - 30 - SY - 118;
@@ -84,13 +89,13 @@ static void build() {
     float sx = MW + 24, sw = SIDE - 48, by = VH - 24 - 44;
     const wchar_t* eq[3] = {L"Kalın sesler (140 Hz). Yukarı çekince artar, çift tık sıfırlar.", L"Orta sesler, yani konuşmanın gövdesi (1,2 kHz). Çift tık sıfırlar.", L"İnce sesler (7 kHz). Yukarı çekince artar, çift tık sıfırlar."}; const wchar_t* el[3] = {L"Bas", L"Orta", L"Tiz"};
     for (int n = 0; n < N; n++) {
-        bool bus = n >= STRIPS; StripParams* s = bus ? nullptr : &A->P.strip[n]; BusParams* o = bus ? &A->P.bus[n - STRIPS] : nullptr;
-        add(Pick, R_SIDE, n, sx, TOP + 60, sw, 44, L"", n == PC ? L"Hangi cihazın sesi alınsın? Otomatik seçiliyken Windows'un ana çıkışını izler." : bus ? L"Bu çıkışa bağlanacak cihazı seç." : L"Bu kanala bağlanacak mikrofonu ya da girişi seç.");
+        if (n < STRIPS && !A->shown(n)) continue; bool bus = n >= STRIPS; StripParams* s = bus ? nullptr : &A->P.strip[n]; BusParams* o = bus ? &A->P.bus[n - STRIPS] : nullptr;
+        add(Pick, R_SIDE, n, sx, TOP + 60, sw, 44, L"", n == PC ? L"Hangi cihazın sesi alınsın? Otomatik seçiliyken Windows'un ana çıkışını izler." : n >= APP && !bus ? L"Bu satıra başka bir uygulama seç ya da satırı kaldır." : bus ? L"Bu çıkışa bağlanacak cihazı seç." : L"Bu kanala bağlanacak mikrofonu ya da girişi seç.");
         std::atomic<float>* e[3] = {bus ? &o->bass : &s->bass, bus ? nullptr : &s->mid, bus ? &o->treble : &s->treble};
         for (int k = 0; k < 3; k++) if (e[k]) val(add(EqDot, R_SIDE, n, sx + k * sw / 3, TOP + 124, sw / 3, 212, el[k], eq[k]), *e[k], -12, 12, L"dB");
         float y = TOP + 360; auto slider = [&](const wchar_t* l, const wchar_t* h, std::atomic<float>& v, float lo, float hi, const wchar_t* u) { val(add(Slider, R_SIDE, n, sx, y, sw, 54, l, h), v, lo, hi, u); y += 66; };
         if (bus) { slider(L"Gecikme", L"Bu kulaklığı bekletir. Kulaklıkları eşitle düğmesi bunu senin yerine ayarlar.", o->delay, 0, 500, L"ms"); add(Toggle, R_SIDE, n, sx, by, sw, 44, L"Mono", L"Sol ve sağı birleştirir.").b = &o->mono; continue; }
-        if (n == PC) slider(L"Konuşurken kıs", L"Mikrofonda konuşurken bilgisayar sesini bu kadar kısar, susunca geri açar.", s->duck, 0, 30, L"dB");
+        if (n >= PC) slider(L"Konuşurken kıs", L"Mikrofonda konuşurken bu sesi bu kadar kısar, susunca geri açar.", s->duck, 0, 30, L"dB");
         else slider(L"Gürültü kapısı", L"Konuşmadığında fan ve klavye sesini keser. Sesin kesiliyorsa azalt.", s->gate, 0, 10, L"");
         slider(L"Sıkıştırma", L"Kısık sesi yükseltir, bağırmayı yumuşatır. Konuşma için 3 ile 5 arası iyidir.", s->comp, 0, 10, L""); slider(L"Denge", L"Sesi sol ya da sağ kulağa kaydırır. Çift tık ortalar.", s->pan, -1, 1, L"");
         add(Toggle, R_SIDE, n, sx, by, 78, 44, L"Mono", L"Sol ve sağı birleştirir. Tek kulaktan gelen mikrofonu iki kulağa verir.").b = &s->mono; add(Toggle, R_SIDE, n, sx + 86, by, 78, 44, L"Solo", L"Yalnızca solo kaynaklar duyulur.").b = &s->solo;
@@ -120,7 +125,7 @@ static void setPos(const Control& c, float p) {
     touch(c.region); touchOwn(c.own); if (c.unit[0] == L'm') touch(R_LEFT);
 }
 static bool isOn(const Control& c) {
-    if (onDirect(c)) return c.own == PC;
+    if (onDirect(c)) return c.own >= PC;
     if (c.kind == Mute && isBus(c) && A->direct[busOf(c)]) { BOOL m = FALSE; if (auto* e = A->vol[busOf(c)].p) e->GetMute(&m); return m; }
     return c.b && *c.b;
 }
@@ -134,9 +139,9 @@ static S valueText(const Control& c) {
 }
 
 // ---- Çizim
-static S busName(int b) { return NAMES[STRIPS + b]; }
+static S busName(int b) { return nameOf(STRIPS + b); }
 static S deviceText(int p) {
-    if (p == PC && A->inId[PC].empty()) return L"Bütün Windows sesi";
+    if (p >= APP && p < STRIPS) return L"Ayrı kanal"; if (p == PC && A->P.apps) return L"Kalan bütün sesler"; if (p == PC && A->inId[PC].empty()) return L"Bütün Windows sesi";
     const S& id = p < STRIPS ? A->inId[p] : A->busId[p - STRIPS]; if (id.empty()) return p < STRIPS ? L"Giriş seçilmedi" : L"Boş";
     auto* d = App::find(p < STRIPS && p != PC ? A->ins : A->outs, id); return d ? d->name : L"Bağlı değil";
 }
@@ -147,7 +152,8 @@ static S errorText(HRESULT h) {
     } wchar_t b[40]; swprintf(b, 40, L"Hata 0x%08lX", (unsigned long)h); return b;
 }
 static S statusText(int p, Color& c) { // kaynakta boş dönerse cihaz adı yazılır
-    c = T->mut; bool bus = p >= STRIPS; if (bus && A->direct[p - STRIPS]) return L"Windows çalıyor"; if (!A->power) return bus ? L"Mikser kapalı" : L""; Node& n = bus ? (Node&)A->out[p - STRIPS] : A->in[p];
+    c = T->mut; bool bus = p >= STRIPS; if (bus && A->direct[p - STRIPS]) return L"Windows çalıyor"; if (!A->power) return bus ? L"Mikser kapalı" : L""; Node& n = A->node(p);
+    if (p >= APP && !bus) { if (!A->guard.active()) return L"Tam denetim kapalı"; if (A->split == App::Broken) { c = danger(); return L"Ayrılamadı"; } if (A->split == App::Trapped) { c = danger(); return L"Yeniden aç"; } if (!A->appOpen[p - APP]) return L"Açık değil"; if (A->split == App::Opening) return L"Bağlanıyor"; }
     if (n.state == State::Live && (bus ? A->P.bus[p - STRIPS].mute : A->P.strip[p].mute)) { c = danger(); return L"Susturuldu"; }
     switch (n.state.load()) {
     case State::Live: if (p == PC && A->guard.active() && A->systemPercent < 100) return A->systemPercent ? L"Windows sesi %" + std::to_wstring(A->systemPercent) : L"Windows'ta sessiz"; if (!bus) return L""; { int ms = (int)lrintf(A->P.bus[p - STRIPS].delay); return ms ? std::to_wstring(ms) + L" ms bekliyor" : S(L"Çalıyor"); }
@@ -155,8 +161,8 @@ static S statusText(int p, Color& c) { // kaynakta boş dönerse cihaz adı yaz�
     }
 }
 static RectF regionRect(int r) {
-    float y = HEAD + 3 * ROWH; if (r == R_TOP) return RectF(0, 0, VW, TOP); if (r == R_HEAD) return RectF(0, TOP, MW, HEAD - TOP); if (r == R_SIDE) return RectF(MW, TOP, SIDE, VH - TOP); if (r == R_LEFT) return RectF(0, y, CX - 4, VH - y);
-    if (r < R_HEAD) return RectF(0, HEAD + (r - R_ROW) * ROWH, MW, ROWH); int b = r - R_STRIP; float x = colX(b) - 4; return RectF(x, y, b == BUSES - 1 ? MW - x : COLW + 8, VH - y);
+    float y = HEAD + rows.size() * ROWH; if (r == R_TOP) return RectF(0, 0, VW, TOP); if (r == R_HEAD) return RectF(0, TOP, MW, HEAD - TOP); if (r == R_SIDE) return RectF(MW, TOP, SIDE, VH - TOP); if (r == R_LEFT) return RectF(0, y, CX - 4, VH - y);
+    if (r < R_HEAD) return rowY(r - R_ROW) < 0 ? RectF() : RectF(0, rowY(r - R_ROW), MW, ROWH); int b = r - R_STRIP; float x = colX(b) - 4; return RectF(x, y, b == BUSES - 1 ? MW - x : COLW + 8, VH - y);
 }
 static void drawButton(Graphics& g, const Control& c, bool hot) {
     bool top = c.region == R_TOP, on = false; float cx = c.r.X + c.r.Width / 2, cy = c.r.Y + c.r.Height / 2; Color barHot = rgb(0x33444F);
@@ -169,7 +175,7 @@ static void drawButton(Graphics& g, const Control& c, bool hot) {
         Color line = T->barMut, dot = rgb(0xE8554C); box(g, c.r, 5, hot ? &barHot : nullptr, &line); box(g, RectF(c.r.X + 18, cy - 5, 10, 10), 5, &dot); text(g, l, RectF(c.r.X + 38, c.r.Y, c.r.Width - 44, c.r.Height), 14, WHITE, LEFT, true); return;
     }
     S l = c.label; bool main = c.id == ID_SYNC || c.id == ID_SYNC_NEXT; if (c.id == ID_SYNC) l = !A->power ? L"Mikseri aç" : sync_.on ? L"Eşitlemeyi bitir" : L"Kulaklıkları eşitle"; if (c.id == ID_SYNC_NEXT && nextBus(sync_.b) >= 0) l = L"Sonraki: " + busName(nextBus(sync_.b));
-    if (main) { Color f = T->ink; if (hot) f = darkNow ? rgb(0xFFFFFF) : rgb(0x2B3B49); box(g, c.r, 5, &f); text(g, l, c.r, 14, T->bg, CENTER, true); } else { box(g, c.r, 5, hot ? &T->hot : nullptr, &T->cell); text(g, l, c.r, 14, T->ink, CENTER); } (void)top;
+    if (main) { Color f = T->ink; if (hot) f = darkNow ? rgb(0xFFFFFF) : rgb(0x2B3B49); box(g, c.r, 5, &f); text(g, l, c.r, 14, T->bg, CENTER, true); } else { box(g, c.r, 5, hot ? &T->hot : nullptr, &T->cell); if (c.id == ID_ADDAPP) { icon(g, IcoPlus, c.r.X + 17, cy, 13, T->ink); text(g, l, RectF(c.r.X + 24, c.r.Y, c.r.Width - 28, c.r.Height), 13.5f, T->ink, CENTER); } else text(g, l, c.r, 14, T->ink, CENTER); } (void)top;
 }
 static float eqY(const Control& c, float db) { return c.r.Y + 86 - db / 12 * 74; }
 static void drawEq(Graphics& g, int own, float x, float w) { // düz çizgi: değişiklik yok. Uçlar raf, orta tepe filtresi.
@@ -196,7 +202,7 @@ static void drawControl(Graphics& g, const Control& c, bool hot, bool en) {
         text(g, c.label, RectF(c.r.X, c.r.Y + 174, c.r.Width, 18), 13.5f, en ? T->ink : T->mut, CENTER); text(g, valueText(c), RectF(c.r.X, c.r.Y + 192, c.r.Width, 18), 13.5f, hot && en ? T->ink : T->mut, CENTER, hot && en); break; }
     case Pick:
         if (c.region == R_HEAD) { int b = busOf(c); bool none = A->busId[b].empty(); if (hot) box(g, c.r, 5, &T->hot); text(g, busName(b), RectF(c.r.X + 4, c.r.Y + 6, 40, 20), 16, none ? T->mut : T->ink, LEFT, true); icon(g, IcoDown, c.r.X + 36, c.r.Y + 16, 15, T->mut); text(g, deviceText(c.own), RectF(c.r.X + 4, c.r.Y + 27, c.r.Width - 8, 18), 12.5f, T->mut); }
-        else if (c.region == R_SIDE) { box(g, c.r, 5, hot ? &T->hot : nullptr, &T->cell); S d = c.own == PC && A->inId[PC].empty() ? S(L"Otomatik (Windows ana çıkışı)") : deviceText(c.own); if (d == L"Boş") d = L"Kulaklık seç"; if (d == L"Giriş seçilmedi") d = L"Giriş seç"; text(g, d, RectF(c.r.X + 12, c.r.Y, c.r.Width - 44, c.r.Height), 14, T->ink); icon(g, IcoDown, c.r.GetRight() - 18, cy, 18, T->mut); }
+        else if (c.region == R_SIDE) { box(g, c.r, 5, hot ? &T->hot : nullptr, &T->cell); S d = c.own >= APP && c.own < STRIPS ? A->appName[c.own - APP] : c.own == PC && A->inId[PC].empty() ? S(L"Otomatik (Windows ana çıkışı)") : deviceText(c.own); if (d == L"Boş") d = L"Kulaklık seç"; if (d == L"Giriş seçilmedi") d = L"Giriş seç"; text(g, d, RectF(c.r.X + 12, c.r.Y, c.r.Width - 44, c.r.Height), 14, T->ink); icon(g, IcoDown, c.r.GetRight() - 18, cy, 18, T->mut); }
         else { box(g, c.r, 6, hot ? &T->hot : nullptr, &T->mut, 1, true); icon(g, IcoPlus, cx, cy - 14, 22, T->ink); text(g, c.label, RectF(c.r.X, cy + 4, c.r.Width, 22), 13.5f, T->ink, CENTER); }
         break;
     default: break;
@@ -204,15 +210,15 @@ static void drawControl(Graphics& g, const Control& c, bool hot, bool en) {
 }
 static bool isHot(int i) { return i == hover || i == drag || (keys && i == focus); }
 static void drawRegion(Graphics& g, int r) {
-    RectF q = regionRect(r); g.SetClip(q); Pen line(T->line, 1); SolidBrush bg(r == R_TOP ? T->bar : r == R_SIDE ? T->surf : T->bg); g.FillRectangle(&bg, q); Color c;
+    RectF q = regionRect(r); if (q.Width <= 0) return; g.SetClip(q); Pen line(T->line, 1); SolidBrush bg(r == R_TOP ? T->bar : r == R_SIDE ? T->surf : T->bg); g.FillRectangle(&bg, q); Color c;
     if (r == R_TOP) {
         box(g, RectF(24, 18, 28, 28), 5, &YEL); Pen thin(INK, 1.6f), thick(INK, 4); for (float x : {32.f, 38.f, 44.f}) g.DrawLine(&thin, x, 24.f, x, 40.f); g.DrawLine(&thick, 29.5f, 28.5f, 34.5f, 28.5f); g.DrawLine(&thick, 35.5f, 35.f, 40.5f, 35.f); g.DrawLine(&thick, 41.5f, 27.f, 46.5f, 27.f);
-        text(g, APP, RectF(64, 0, 112, TOP), 18, WHITE, LEFT, true); float end = 0; for (auto& k : C) if (k.id == ID_SCENE) end = k.r.GetRight(); box(g, RectF(180, 10, end - 176, 44), 7, &T->barWell);
+        text(g, TITLE, RectF(64, 0, 112, TOP), 18, WHITE, LEFT, true); float end = 0; for (auto& k : C) if (k.id == ID_SCENE) end = k.r.GetRight(); box(g, RectF(180, 10, end - 176, 44), 7, &T->barWell);
     } else if (r == R_HEAD) { text(g, L"Hangi ses nereye gidiyor", RectF(38, 106, 390, 30), 20, T->ink, LEFT, true);
     } else if (r < R_HEAD) {
-        int p = r - R_ROW; float cy = q.Y + ROWH / 2; g.DrawLine(&line, 24.f, q.Y + .5f, MW - 24, q.Y + .5f); int h = hover >= 0 && C[hover].kind == Select && C[hover].own == p; if ((p == sel && !sync_.on) || h) box(g, RectF(24, cy - 41, SRCW, 82), 6, p == sel && !sync_.on ? &T->surf : &T->hot);
-        S s = statusText(p, c); text(g, NAMES[p], RectF(38, cy - 24, 138, 24), 16, T->ink, LEFT, true); text(g, s.empty() ? deviceText(p) : s, RectF(38, cy + 1, 138, 18), 12.5f, c);
-        for (auto& k : C) if (k.kind == HFader && k.own == p) text(g, valueText(k), RectF(188, cy + 11, 160, 18), 12.5f, T->mut);
+        int p = r - R_ROW; float cy = q.Y + ROWH / 2; g.DrawLine(&line, 24.f, q.Y + .5f, MW - 24, q.Y + .5f); int h = hover >= 0 && C[hover].kind == Select && C[hover].own == p; if ((p == sel && !sync_.on) || h) box(g, RectF(24, cy - rowBox() / 2, SRCW, rowBox()), 6, p == sel && !sync_.on ? &T->surf : &T->hot);
+        S s = statusText(p, c); text(g, nameOf(p), RectF(38, cy - 24, 138, 24), 16, T->ink, LEFT, true); text(g, s.empty() ? deviceText(p) : s, RectF(38, cy + 1, 138, 18), 12.5f, c);
+        for (auto& k : C) if (k.kind == HFader && k.own == p) text(g, valueText(k), RectF(188, cy + std::min(11.f, ROWH / 2 - 25), 160, 18), 12.5f, T->mut);
     } else if (r == R_LEFT) {
         g.DrawLine(&line, 24.f, q.Y + .5f, q.GetRight(), q.Y + .5f); int live = 0, dly = 0; bool dir = false; for (int b = 0; b < BUSES; b++) { if (A->direct[b]) { dir = true; live++; } else if (A->out[b].state == State::Live) { live++; dly += A->P.bus[b].delay > .5f; } }
         static const wchar_t* count[] = {L"", L"Bir kulaklık", L"İki kulaklık", L"Üç kulaklık", L"Dört kulaklık"}; S s;
@@ -220,7 +226,7 @@ static void drawRegion(Graphics& g, int r) {
         text(g, L"Kulaklıklar", RectF(38, SY + 4, 340, 28), 20, T->ink, LEFT, true); text(g, s, RectF(38, SY + 42, 330, 46), 14, T->mut, LEFT, false, true);
         S t; bool strong = false; int h = drag >= 0 ? drag : hover >= 0 ? hover : keys ? focus : -1;
         if (!notice.empty()) { t = notice; strong = true; } else if (h >= 0 && h < (int)C.size()) { const Control& k = C[h];
-            if (onDirect(k)) t = k.own == PC ? L"Bu çıkış Windows'un ana çıkışı: bilgisayar sesini zaten doğrudan çalıyor." : L"Bu çıkışı Windows doğrudan çalıyor. Bu sesi de vermek için Tam denetim'i aç.";
+            if (onDirect(k)) t = k.own >= PC ? L"Bu çıkış Windows'un ana çıkışı: bilgisayar sesini zaten doğrudan çalıyor." : L"Bu çıkışı Windows doğrudan çalıyor. Bu sesi de vermek için Tam denetim'i aç.";
             else if (!enabled(k)) t = L"Bu çıkışı Windows doğrudan çalıyor, bu ayar ona işlemez. Tam denetim'i açarsan işler."; else if (directFader(k)) t = L"Bu çıkışın Windows ses düzeyi."; else if (k.id == ID_SYNC) t = A->power ? L"Kulaklıkların aynı anda çalmasını kulağınla ayarlarsın." : L"Mikseri yeniden çalıştırır."; else t = k.help;
             if (k.kind == Pick && App::find(A->outs, k.own >= STRIPS ? A->busId[busOf(k)] : S())) t = deviceText(k.own) + L". " + t; }
         text(g, t, RectF(38, SY + 164, 350, VH - SY - 176), strong ? 14.5f : 13.5f, strong ? T->ink : T->mut, LEFT, strong, true);
@@ -233,7 +239,7 @@ static void drawRegion(Graphics& g, int r) {
             text(g, ms ? std::to_wstring(std::abs(ms)) + L" ms" : S(L"Fark yok"), RectF(x, TOP + 252, w, 34), 26, T->ink, CENTER, true); text(g, ms ? (ms > 0 ? o : a) + L" bekletiliyor" : S(), RectF(x, TOP + 284, w, 20), 13.5f, T->mut, CENTER);
             text(g, a + L" beklesin", RectF(x, TOP + 318, 140, 20), 13, T->mut); text(g, o + L" beklesin", RectF(x + w - 140, TOP + 318, 140, 20), 13, T->mut, RIGHT);
         } else {
-            S s = statusText(sel, c); text(g, NAMES[sel], RectF(x, TOP + 22, w, 28), 20, T->ink, LEFT, true); text(g, s, RectF(x + 110, TOP + 24, w - 110, 26), 13, c, RIGHT); drawEq(g, sel, x, w);
+            S s = statusText(sel, c); text(g, nameOf(sel), RectF(x, TOP + 22, sel >= APP && sel < STRIPS ? 160 : w, 28), 20, T->ink, LEFT, true); text(g, s, RectF(x + 110, TOP + 24, w - 110, 26), 13, c, RIGHT); drawEq(g, sel, x, w);
             if (sel >= STRIPS && A->direct[sel - STRIPS]) text(g, L"Bu çıkışı Windows doğrudan çalıyor. Ton ve gecikme ayarları için Tam denetim'i aç.", RectF(x, TOP + 438, w, 66), 13.5f, T->mut, LEFT, false, true);
         }
     } else {
@@ -254,7 +260,7 @@ static int px(float v) { return (int)lrintf(v * sc); }
 static void fill(HDC dc, float x, float y, float w, float h, Color c) { RECT r = {px(x), px(y), px(x + w), px(y + h)}; SetDCBrushColor(dc, c.ToCOLORREF()); FillRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH)); }
 static const Control* faderOf(int p) { for (auto& c : C) if (c.own == p && (c.kind == HFader || c.kind == VFader)) return &c; return nullptr; }
 static RectF track(const Control& c) { return c.kind == HFader ? RectF(c.r.X + 8, c.r.Y + 8, c.r.Width - 16, 8) : RectF(c.r.X + 8, c.r.Y + 6, 32, c.r.Height - 12); }
-static bool hasMeter(int p) { return p < STRIPS || !A->busId[p - STRIPS].empty(); }
+static bool hasMeter(int p) { return p < STRIPS ? A->shown(p) : !A->busId[p - STRIPS].empty(); }
 static MeterView view(int p) { const Control* c = faderOf(p); if (!c) return {0, 0, 0, 0}; RectF t = track(*c); float len = (c->kind == HFader ? t.Width : t.Height) * sc; const Meter& m = meter[p]; return {(int)(taper(m.l) * len), (int)(taper(m.r) * len), (int)(taper(m.hold) * len), (int)(getPos(*c) * len)}; }
 static RECT meterRect(int p) { RectF t = track(*faderOf(p)); return p < STRIPS ? RECT{px(t.X - 8), px(t.Y - 9), px(t.GetRight() + 8), px(t.Y + 17)} : RECT{px(t.X - 6), px(t.Y - 8), px(t.GetRight() + 6), px(t.GetBottom() + 8)}; }
 static void drawMeter(HDC dc, int p) {
@@ -288,8 +294,8 @@ static S runKey(bool* set = nullptr) { // Windows ile başlatma kaydı (yalnızc
     RegQueryValueExW(k, L"SesMasasi", nullptr, nullptr, (BYTE*)b, &n); RegCloseKey(k); return b;
 }
 static void tray(DWORD what, const wchar_t* info = nullptr) {
-    NOTIFYICONDATAW n{}; n.cbSize = sizeof n; n.hWnd = W; n.uID = 1; n.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP; n.uCallbackMessage = WM_TRAY; n.hIcon = (HICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED); lstrcpynW(n.szTip, APP, 128);
-    if (info) { n.uFlags |= NIF_INFO; lstrcpynW(n.szInfoTitle, APP, 64); lstrcpynW(n.szInfo, info, 256); } Shell_NotifyIconW(what, &n);
+    NOTIFYICONDATAW n{}; n.cbSize = sizeof n; n.hWnd = W; n.uID = 1; n.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP; n.uCallbackMessage = WM_TRAY; n.hIcon = (HICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED); lstrcpynW(n.szTip, TITLE, 128);
+    if (info) { n.uFlags |= NIF_INFO; lstrcpynW(n.szInfoTitle, TITLE, 64); lstrcpynW(n.szInfo, info, 256); } Shell_NotifyIconW(what, &n);
 }
 static void show() { ShowWindow(W, IsIconic(W) ? SW_RESTORE : SW_SHOW); SetForegroundWindow(W); }
 static void applyTheme() { // başlık çubuğu her iki temada da üst çubukla aynı renkte
@@ -341,7 +347,7 @@ static void sceneMenu(const Control& c);
 static void command(int id) {
     if (id >= ID_TAB && id < ID_TAB + 4) { if (sync_.on) syncEnd(true); A->loadScene(tabs[id - ID_TAB]); dirty = ~0u; return; }
     if (id >= ID_THEME && id < ID_THEME + 3) { A->theme = id - ID_THEME; applyTheme(); A->save(); return; }
-    if (sync_.on && (id == ID_POWER || id == ID_REC || id == ID_FULL || id == ID_SCENE || id == ID_RESET)) syncEnd(true);
+    if (sync_.on && (id == ID_ADDAPP || id == ID_POWER || id == ID_REC || id == ID_FULL || id == ID_SCENE || id == ID_RESET)) syncEnd(true);
     switch (id) {
     case ID_FULL:
         if (A->guard.active()) fullOff(); else if (!A->power) say(L"Önce mikseri aç."); else fullOn(); return;
@@ -366,7 +372,7 @@ static void command(int id) {
     case ID_FOLDER: ShellExecuteW(W, L"open", A->recFolder().c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
     case ID_SOUND: ShellExecuteW(W, L"open", L"ms-settings:sound", nullptr, nullptr, SW_SHOWNORMAL); break;
     case ID_RESET:
-        if (MessageBoxW(W, L"Bütün ses, ton ve gecikme ayarları sıfırlansın mı? Seçtiğin cihazlar ve yollar kalır.", APP, MB_YESNO | MB_ICONQUESTION) == IDYES) { for (auto& c : C) { if (c.v) *c.v = c.def; if (c.b && c.id <= 0) *c.b = false; } dirty = ~0u; } break;
+        if (MessageBoxW(W, L"Bütün ses, ton ve gecikme ayarları sıfırlansın mı? Seçtiğin cihazlar ve yollar kalır.", TITLE, MB_YESNO | MB_ICONQUESTION) == IDYES) { for (auto& c : C) { if (c.v) *c.v = c.def; if (c.b && c.id <= 0) *c.b = false; } dirty = ~0u; } break;
     case ID_CABLE:
         if (MessageBoxW(W, L"Tam denetim için bilgisayarda bir sanal ses kablosu gerekiyor, bulunamadı.\n\n1. Ücretsiz VB-CABLE programını kur (vb-audio.com).\n2. Bilgisayarı yeniden başlat.\n3. Tam denetim düğmesine yeniden bas, gerisini program yapar.\n\nVB-CABLE sayfası açılsın mı?", L"Tam denetim", MB_YESNO | MB_ICONINFORMATION) == IDYES) ShellExecuteW(W, L"open", L"https://vb-audio.com/Cable/", nullptr, nullptr, SW_SHOWNORMAL); break;
     }
@@ -377,7 +383,7 @@ static void settingsMenu(const Control& c) {
     HMENU m = CreatePopupMenu(); auto item = [&](int id, const wchar_t* t, bool on = false) { AppendMenuW(m, MF_STRING | (on ? MF_CHECKED : 0), id, t); }; auto line = [&] { AppendMenuW(m, MF_SEPARATOR, 0, nullptr); };
     HMENU th = CreatePopupMenu(); const wchar_t* tn[3] = {L"Windows ile aynı", L"Açık", L"Koyu"}; for (int k = 0; k < 3; k++) AppendMenuW(th, MF_STRING | (A->theme == k ? MF_CHECKED : 0), ID_THEME + k, tn[k]);
     item(ID_POWER, L"Mikser açık", A->power); AppendMenuW(m, MF_POPUP, (UINT_PTR)th, L"Görünüm"); line(); item(ID_AUTORUN, L"Windows ile başlat", !runKey().empty()); item(ID_TRAY, L"Kapatınca tepside çalışmaya devam et", A->trayOnClose); item(ID_HOTKEY, L"Ctrl+Alt+M mikrofonu sustursun", A->hotkey); line();
-    item(ID_FOLDER, L"Kayıt klasörünü aç"); item(ID_SOUND, L"Windows ses ayarları"); line(); item(ID_RESET, L"Bütün ayarları sıfırla..."); item(ID_EXIT, L"Çıkış"); S v = S(APP) + L" " + VERSION; line(); AppendMenuW(m, MF_STRING | MF_GRAYED, 0, v.c_str());
+    item(ID_FOLDER, L"Kayıt klasörünü aç"); item(ID_SOUND, L"Windows ses ayarları"); line(); item(ID_RESET, L"Bütün ayarları sıfırla..."); item(ID_EXIT, L"Çıkış"); S v = S(TITLE) + L" " + VERSION; line(); AppendMenuW(m, MF_STRING | MF_GRAYED, 0, v.c_str());
     POINT p = below(c); int id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTALIGN, p.x + (int)(c.r.Width * sc), p.y, 0, W, nullptr); DestroyMenu(m); if (id) command(id);
 }
 static void sceneMenu(const Control& c) {
@@ -394,7 +400,22 @@ static void sceneMenu(const Control& c) {
     else if (id >= ID_SCENES && id < ID_SCENES_DEL) A->loadScene(list[id - ID_SCENES]);
     loadTabs(); build();
 }
+static void appMenu(const Control& c, int row) { // row -1: yeni satır
+    if (!Programs::supported()) { say(L"Uygulamaları ayırmak için Windows 10 sürüm 2004 ya da daha yenisi gerekiyor.", 9000); return; }
+    auto list = A->playing(); HMENU m = CreatePopupMenu(); size_t free = 0; S cur = row < 0 ? S() : A->appExe[row];
+    for (size_t i = 0; i < list.size() && i < 100; i++) { bool used = false; for (int k = 0; k < APPS; k++) used |= k != row && A->appExe[k] == list[i].exe; if (used) continue; free++; AppendMenuW(m, MF_STRING | (list[i].exe == cur ? MF_CHECKED : 0), ID_APPS + i, (menuText(list[i].name) + L"  (" + menuText(list[i].exe) + L")").c_str()); }
+    if (!free) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"Ses çalan başka uygulama yok. Önce uygulamada bir ses çal.");
+    if (row >= 0) { AppendMenuW(m, MF_SEPARATOR, 0, nullptr); AppendMenuW(m, MF_STRING, ID_APP_REMOVE, L"Satırı kaldır"); }
+    POINT p = below(c); int id = TrackPopupMenu(m, TPM_RETURNCMD, p.x, p.y, 0, W, nullptr); DestroyMenu(m); if (!id) return;
+    if (id == ID_APP_REMOVE) { S n = A->appName[row]; A->setApp(row, {}); sel = PC; say(n + L" yeniden Bilgisayar satırından çalıyor."); }
+    else {
+        if (!A->guard.active()) { if (!A->power) { say(L"Önce mikseri aç."); return; } if (MessageBoxW(W, L"Uygulamaları ayırmak Tam denetim ister.\n\nTam denetim açılsın mı?", L"Uygulama ekle", MB_YESNO | MB_ICONQUESTION) != IDYES || !fullOn()) return; }
+        if (row < 0) row = A->freeRow(); if (row < 0) return; A->setApp(row, list[id - ID_APPS]); sel = APP + row; say(A->appName[row] + L" artık ayrı bir satırda. Sesini ve kulaklıklarını oradan ayarla.");
+    }
+    build();
+}
 static void deviceMenu(const Control& c) {
+    if (c.own >= APP && c.own < STRIPS) { appMenu(c, c.own - APP); return; }
     if (c.own == PC && A->guard.active()) { say(L"Tam denetim açıkken bilgisayar sesi kendiliğinden alınır. Başka cihaz seçmek için onu kapat."); return; }
     bool bus = isBus(c); S& cur = bus ? A->busId[busOf(c)] : A->inId[c.own]; auto& list = bus || c.own == PC ? A->outs : A->ins; HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING | (cur.empty() ? MF_CHECKED : 0), ID_DEV, c.own == PC ? L"Otomatik (Windows ana çıkışı)" : L"Yok"); AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
@@ -405,7 +426,7 @@ static void deviceMenu(const Control& c) {
 }
 static void press(int i) {
     const Control c = C[i]; if (!visible(c)) return; if (c.kind == Select) { if (!sync_.on) { sel = c.own; dirty = ~0u; } return; } if (sync_.on && isBus(c)) { say(L"Önce eşitlemeyi bitir."); return; }
-    if (c.kind == Pick) { deviceMenu(c); return; } if (c.kind == Button) { if (c.id == ID_SYNC_STEP) { sync_.ms = std::max(-400.f, std::min(400.f, sync_.ms + c.def)); touch(R_SIDE); return; } if (c.id == ID_SCENE) { command(ID_SCENE); sceneMenu(c); return; }
+    if (c.kind == Pick) { deviceMenu(c); return; } if (c.kind == Button) { if (c.id == ID_SYNC_STEP) { sync_.ms = std::max(-400.f, std::min(400.f, sync_.ms + c.def)); touch(R_SIDE); return; } if (c.id == ID_SCENE) { command(ID_SCENE); sceneMenu(c); return; } if (c.id == ID_ADDAPP) { if (sync_.on) syncEnd(true); appMenu(c, -1); return; }
         if (c.id == ID_SETTINGS) settingsMenu(c); else command(c.id); return; }
     if (!enabled(c)) return;
     if (c.kind == Mute && isBus(c) && A->direct[busOf(c)]) { if (auto* e = A->vol[busOf(c)].p) e->SetMute(!isOn(c), nullptr); } else *c.b = !*c.b;
@@ -420,15 +441,19 @@ static void nudge(int i, float steps) { // fare tekeri ve ok tuşları; milisani
 static void tick() {
     static int n = 0; n++;
     if (n % 3 == 0) { int old = A->systemPercent; if (A->poll()) { A->save(); syncEnd(true); say(L"Sanal aygıt sesi geçirmedi, Tam denetim kapatıldı. Çıkışın eski haline döndü.", 12000); dirty = ~0u; } if (old != A->systemPercent) touchOwn(PC); }
+    if (n % 9 == 0) { // uygulama kanalları: durum değişince satırlar yenilenir
+        static int was = 0; A->pollApps(); int now = A->split | (A->P.apps ? 8 : 0); for (int k = 0; k < APPS; k++) now |= A->appOpen[k] ? 16 << k : 0;
+        if (now != was) { int old = was & 7; was = now; for (int i : rows) touchOwn(i); if (old != A->split) { if (A->split == App::Broken) say(L"Windows uygulama seslerini ayıramadı. Ses eskisi gibi Bilgisayar satırından çalıyor. Yeniden denemek için Tam denetim'i kapatıp aç.", 15000); if (A->split == App::Trapped) say(L"Ses Masası'nı " + A->trappedBy + L" başlatmış, bu yüzden sesler ayrılamıyor. Programı kapatıp masaüstünden aç.", 15000); } }
+    }
     if (sync_.on) { float was[BUSES]; for (int b = 0; b < BUSES; b++) was[b] = A->P.bus[b].delay; syncApply(); for (int b = 0; b < BUSES; b++) if (was[b] != A->P.bus[b].delay) touchOwn(STRIPS + b); if (A->out[sync_.ref].state != State::Live || A->out[sync_.b].state != State::Live) { syncEnd(true); say(L"Kulaklıklardan biri ayrıldı, eşitleme durdu."); } }
     else if (sync_.startAt && (int)(GetTickCount() - sync_.startAt) > 0) syncStart();
     for (int p = 0; p < STRIPS + BUSES; p++) { // göstergeler: anında yükselir, yavaşça düşer
         Meter& m = meter[p]; float l = 0, r = 0; bool bus = p >= STRIPS;
         if (bus && A->direct[p - STRIPS]) { l = meter[PC].l; r = meter[PC].r; if (!A->power) l = r = -60; m.l = l; m.r = r; m.hold = A->power ? meter[PC].hold : -60; continue; }
-        auto& pk = bus ? A->out[p - STRIPS].peak : A->src[p].peak; auto db = [](float v) { return v < .001f ? -60.f : 20 * log10f(v); }; l = db(pk[0].exchange(0)); r = db(pk[1].exchange(0));
+        auto& pk = bus ? A->out[p - STRIPS].peak : A->src[p == PC && A->P.apps ? (int)REST : p].peak; auto db = [](float v) { return v < .001f ? -60.f : 20 * log10f(v); }; l = db(pk[0].exchange(0)); r = db(pk[1].exchange(0)); if (p >= APP && !bus && !A->P.apps) l = r = -60;
         m.l = std::max(l, m.l - 1.1f); m.r = std::max(r, m.r - 1.1f); float q = std::max(l, r); if (q >= m.hold) { m.hold = q; m.wait = 40; } else if (--m.wait < 0) m.hold = std::max(-60.f, m.hold - 1.f);
     }
-    static State last[STRIPS + BUSES]; for (int p = 0; p < STRIPS + BUSES; p++) { State s = p < STRIPS ? A->in[p].state : A->out[p - STRIPS].state; if (s != last[p]) { last[p] = s; touchOwn(p); touch(R_LEFT); } }
+    static State last[STRIPS + BUSES]; for (int p = 0; p < STRIPS + BUSES; p++) { State s = A->node(p).state; if (s != last[p]) { last[p] = s; touchOwn(p); touch(R_LEFT); } }
     if (A->rec.on && n % 15 == 0) touch(R_TOP); if (A->rec.failed && A->rec.on) { A->rec.stop(); say(L"Kayıt durdu: diske yazılamadı.", 15000); touch(R_TOP); }
     if (n % 15 == 0 && drag < 0) for (int b = 0; b < BUSES; b++) if (A->direct[b]) { static float v0[BUSES]; static BOOL m0[BUSES]; float v = 0; BOOL m = FALSE; if (auto* e = A->vol[b].p) { e->GetMasterVolumeLevelScalar(&v); e->GetMute(&m); if (v != v0[b] || m != m0[b]) { v0[b] = v; m0[b] = m; touchOwn(STRIPS + b); } } }
     if (!notice.empty() && (int)(GetTickCount() - noticeUntil) > 0) { notice.clear(); touch(R_LEFT); }
@@ -491,9 +516,9 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR args, int) {
     CreateMutexW(nullptr, FALSE, L"SesMasasiTek"); if (GetLastError() == ERROR_ALREADY_EXISTS) { if (HWND o = FindWindowW(CLS, nullptr)) { ShowWindow(o, SW_SHOW); if (IsIconic(o)) ShowWindow(o, SW_RESTORE); SetForegroundWindow(o); } return 0; }
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED); GdiplusStartupInput gi; ULONG_PTR gt; GdiplusStartup(&gt, &gi, nullptr);
     PROCESS_POWER_THROTTLING_STATE pt{1, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0}; SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pt, sizeof pt); // arka planda yavaşlatılma
-    static App app; A = &app; if (!app.init()) { MessageBoxW(nullptr, L"Windows ses sistemine ulaşılamadı.", APP, MB_ICONERROR); return 1; } loadTabs(); build();
+    static App app; A = &app; if (!app.init()) { MessageBoxW(nullptr, L"Windows ses sistemine ulaşılamadı.", TITLE, MB_ICONERROR); return 1; } loadTabs(); build();
     WNDCLASSEXW c{}; c.cbSize = sizeof c; c.style = CS_DBLCLKS; c.lpfnWndProc = proc; c.hInstance = hi; c.lpszClassName = CLS; c.hIcon = (HICON)LoadImageW(hi, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE); c.hIconSm = (HICON)LoadImageW(hi, MAKEINTRESOURCEW(1), IMAGE_ICON, 16, 16, 0); RegisterClassExW(&c);
-    W = CreateWindowExW(0, CLS, APP, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 800, 600, nullptr, nullptr, hi, nullptr);
+    W = CreateWindowExW(0, CLS, TITLE, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 800, 600, nullptr, nullptr, hi, nullptr);
     applyTheme();
     { // ekrana sığan, oranı koruyan ilk boyut; sonraki açılışlarda son boyut
         MONITORINFO mi{}; mi.cbSize = sizeof mi; GetMonitorInfoW(MonitorFromWindow(W, MONITOR_DEFAULTTONEAREST), &mi); RECT wa = mi.rcWork, e{0, 0, 0, 0}; UINT dpi = GetDpiForWindow(W); AdjustWindowRectExForDpi(&e, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi); int fx = e.right - e.left, fy = e.bottom - e.top, aw = wa.right - wa.left, ah = wa.bottom - wa.top;

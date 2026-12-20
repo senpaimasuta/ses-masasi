@@ -13,13 +13,14 @@ Windows için Türkçe, ücretsiz ve açık kaynaklı ses mikseri. Bilgisayarın
 - **3 giriş:** mikrofon, ek giriş (yakalama kartı, ikinci mikrofon) ve bilgisayar sesi
 - **4 çıkış (A1-A4):** kablolu, USB, Bluetooth ya da HDMI, hepsi aynı anda
 - **Tam denetim:** tek tıkla ana kulaklık dahil bütün çıkışlar mikserden geçer, kapatınca Windows eski haline döner
+- **Uygulama satırları:** oyun, Discord ya da müzik için ayrı satır aç, her birinin sesini ve gideceği kulaklıkları ayrı ayarla
 - **Eşitle:** kulaklıkları kulağınla aynı ana getirirsin, ayar kulaklık başına hatırlanır
 - **Sahneler:** Oyun, Yayın, Gece ya da kendi düzenin, tek tıkla
 - **Yönlendirme tablosu:** hangi sesin hangi kulaklığa gittiğini tek bakışta görür, tek tıkla değiştirirsin
 - **Açık ve koyu görünüm:** Windows'un temasına uyar, istersen Ayarlar'dan sabitlersin
 - **Giriş başına:** 3 bantlı EQ, gürültü kapısı, kompresör, denge, mono, solo, susturma
 - **Çıkış başına:** bas, tiz, 500 ms'ye kadar geciktirme, mono, susturma
-- **Konuşurken kıs:** mikrofonda konuşurken bilgisayar sesini kendiliğinden kısar
+- **Konuşurken kıs:** mikrofonda konuşurken bilgisayar sesini ya da yalnızca seçtiğin uygulamayı kendiliğinden kısar
 - **Kayıt:** seçtiğin kanalları 24 bit WAV olarak `Müzik\Ses Masası` klasörüne yazar
 - Her çıkışta sınırlayıcı: ses patlamaz
 - Kulaklık çıkıp takılınca kendini toparlar, tepside çalışır, Windows ile başlayabilir
@@ -44,6 +45,15 @@ Ana çıkıştaki sesi normalde Windows kendisi çalar. Mikser o çıkışa EQ y
 - Düğmeyi ya da programı kapatınca Windows'un ana çıkışı eski haline döner. Program beklenmedik şekilde kapanırsa yeniden açman yeter.
 - Sanal kablo sesi geçirmezse program birkaç saniye içinde kendiliğinden eski haline döner.
 
+## Uygulama satırları
+
+**Uygulama ekle**'ye bas ve o an ses çalan uygulamalardan birini seç. Uygulama kendi satırına geçer; sesi, EQ'su ve kulaklıkları ayrı olur. En çok üç satır açılır, geri kalan sesler **Bilgisayar** satırında kalır.
+
+- Tam denetim ve Windows 10 sürüm 2004 (Mayıs 2020) ya da sonrası gerekir.
+- Uygulama kapanınca satırı durur, yeniden açılınca ayarlarıyla devam eder. Satırı kaldırmak için sağdaki listeden **Satırı kaldır**'ı seç.
+- Ayırma çalışmazsa ses kesilmez, bütün sesler birkaç saniye içinde yeniden Bilgisayar satırından çalar.
+- Ayrılmış uygulama çalarken Windows'un bildirim sesleri duyulmayabilir. Yeni açılan bir uygulamanın ilk anı da (yarım saniyeden az) eksik kalabilir.
+
 ## Eşitle
 
 ![Eşitle](docs/esitle.png)
@@ -52,7 +62,7 @@ Bluetooth kulaklıklar geç çalar. **Kulaklıkları eşitle**'ye bas, iki kulak
 
 ## Sahneler
 
-Sahneler üst çubukta sekme olarak durur, yanındaki üç noktadan kendi düzenini kaydedersin. Sahne bütün düğmeleri, faderleri ve yolları saklar; cihazlara ve gecikmelere dokunmaz. Dosyaları `%APPDATA%\SesMasasi\sahneler` klasöründedir, kopyalayıp paylaşabilirsin.
+Sahneler üst çubukta sekme olarak durur, yanındaki üç noktadan kendi düzenini kaydedersin. Sahne bütün düğmeleri, faderleri ve yolları saklar; cihazlara ve gecikmelere dokunmaz. Uygulama satırlarının ayarları da sahneye girer. O satır yokken kaydedilmiş sahneler satıra dokunmaz. Dosyaları `%APPDATA%\SesMasasi\sahneler` klasöründedir, kopyalayıp paylaşabilirsin.
 
 ### Discord ya da OBS'e karışık ses göndermek
 
@@ -83,6 +93,7 @@ for t in testler/*.cpp; do g++ -O2 -std=c++17 -Isrc $t -o test && ./test; done
 | `src/effects.h` | EQ, gürültü kapısı, kompresör, sınırlayıcı |
 | `src/mixer.h` | Yönlendirme ve karıştırma |
 | `src/control.h` | Tam denetim, eşitleme ve sahne kuralları |
+| `src/apps.h` | Uygulama satırlarının kuralları |
 | `src/engine.h` | WASAPI yakalama, çalma ve kayıt |
 | `src/app.h` | Ayarlar, cihazlar, Tam denetim |
 | `src/theme.h`, `src/main.cpp` | Görünüm ve arayüz |
@@ -91,7 +102,7 @@ Windows 10 (1809) ve sonrası, 64 bit.
 
 ## English
 
-Ses Masası ("sound desk") is a free, open-source audio mixer for Windows with a Turkish interface. It plays PC audio on up to four headphones or speakers at once, mixes in a microphone and one extra input, and records to 24-bit WAV. Each input has a 3-band EQ, noise gate, compressor and per-output routing; each output has tone controls, delay and a limiter. Full control mode routes the main output through the mixer with one click (needs VB-CABLE or Voicemeeter installed) and restores the Windows default on exit. An align-by-ear screen syncs Bluetooth and wired headphones, and scenes recall whole mixes. Light and dark themes follow Windows. It is a single portable file.
+Ses Masası ("sound desk") is a free, open-source audio mixer for Windows with a Turkish interface. It plays PC audio on up to four headphones or speakers at once, mixes in a microphone and one extra input, and records to 24-bit WAV. Each input has a 3-band EQ, noise gate, compressor and per-output routing; each output has tone controls, delay and a limiter. Full control mode routes the main output through the mixer with one click (needs VB-CABLE or Voicemeeter installed) and restores the Windows default on exit. Up to three apps (game, chat, music) can get their own row with separate volume, EQ and routing (Windows 10 2004 or later). An align-by-ear screen syncs Bluetooth and wired headphones, and scenes recall whole mixes. Light and dark themes follow Windows. It is a single portable file.
 
 ## Lisans
 

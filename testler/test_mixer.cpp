@@ -6,13 +6,13 @@
 static int bad = 0;
 static void check(const char* name, bool ok, double v) { printf("%-58s %10.3f  %s\n", name, v, ok ? "tamam" : "HATA"); bad += !ok; }
 struct Rig {
-    Params P; Source S[STRIPS]; BusMixer M; double tS = 0, tD = 0.005; int rate; uint64_t ph = 0;
+    Params P; Source S[SOURCES]; BusMixer M; double tS = 0, tD = 0.005; int rate; uint64_t ph = 0;
     std::function<float(int, double)> sig = [](int, double) { return 0.f; }; std::function<bool(double)> feed = [](double) { return true; };
     Rig(int out, int route = 0) : M(route, out, 10), rate(out) { for (auto& s : S) { s.rate = 48000; s.epoch = 1; } }
     std::vector<float> run(double sec) {
         std::vector<float> o, b(rate / 100 * 2), a(960); double end = tD + sec;
         while (tD < end) {
-            if (tS <= tD) { for (int i = 0; i < STRIPS; i++) { for (int k = 0; k < 480; k++) a[k*2] = a[k*2+1] = sig(i, (ph + k) / 48000.0); if (feed(tS)) S[i].ring.write(a.data(), 480, (int64_t)(tS * 1e9)); } ph += 480; tS += .01; }
+            if (tS <= tD) { for (int i = 0; i < SOURCES; i++) { for (int k = 0; k < 480; k++) a[k*2] = a[k*2+1] = sig(i, (ph + k) / 48000.0); if (feed(tS)) S[i].ring.write(a.data(), 480, (int64_t)(tS * 1e9)); } ph += 480; tS += .01; }
             else { M.process(P, S, b.data(), rate / 100, (int64_t)(tD * 1e9)); o.insert(o.end(), b.begin(), b.end()); tD += .01; }
         } return o;
     }
@@ -59,5 +59,14 @@ int main() {
           X.process(g, x.data(), 480, 0, (int64_t)(tD * 1e9)); if (k >= 103) { Y.process(g, y.data(), 480, 0, (int64_t)(tD * 1e9)); if (k >= 350) { sum += (x[400] - y[400]) * 1e6 / 48; cnt++; } } }
         worst = std::max(worst, fabs(sum / cnt)); }
       check("Acildiktan 3 sn sonra iki cikis arasi fark (ms)", worst < .6, worst); }
+    { // Uygulama kanallari: PC kaynagi butun sesi, REST ise uygulamalar cikarilmis halini tasir
+      Rig r(48000); r.sig = [](int i, double t) { return i == PC ? .1f * (sn(1000, t) + sn(2000, t)) : i == APP ? .1f * sn(2000, t) : i == REST ? .1f * sn(1000, t) : i == MIC ? .25f * sn(500, t) : 0; };
+      auto lev = [&](double f) { r.run(.3); auto o = r.run(1.2); return db(amp(o, f, 48000, 9600)); };
+      r.P.strip[PC].route[0] = r.P.strip[APP].route[0] = true; float a = lev(1000), b = lev(2000); check("Ayirma kapaliyken uygulama tek kez duyulur (dB)", fabs(b + 20) < .1 && fabs(a + 20) < .1, b);
+      r.P.apps = true; a = lev(1000); b = lev(2000); check("Ayirma acilinca ses duzeyi degismez (dB)", fabs(a + 20) < .1 && fabs(b + 20) < .1, b);
+      r.P.strip[APP].gain = -20; a = lev(1000); b = lev(2000); check("Uygulama tek basina kisilir (dB)", fabs(a + 20) < .1 && fabs(b + 40) < .1, b); r.P.strip[APP].gain = 0; r.P.strip[APP].route[0] = false; b = lev(2000); check("Uygulama bu kulakliktan cikarilir (dB)", b < -80, b); r.P.strip[APP].route[0] = true;
+      r.P.system = -20; b = lev(2000); check("Windows ses tuslari uygulamayi da kisar (dB)", fabs(b + 40) < .1, b); r.P.system = 0;
+      r.P.strip[APP].duck = 12; b = lev(2000); a = lev(1000); check("Konusurken yalnizca secilen uygulama kisilir (dB)", fabs(b + 32) < .2 && fabs(a + 20) < .1, b); r.P.strip[APP].duck = 0;
+      r.P.syncMask = 1; a = lev(1000); b = lev(2000); check("Esitlemede yalnizca ham bilgisayar sesi (dB)", fabs(a + 20) < .1 && fabs(b + 20) < .1, b); }
     printf(bad ? "\n%d test basarisiz\n" : "\nButun testler gecti\n", bad); return bad;
 }
