@@ -2,7 +2,9 @@
 
 Windows için Türkçe, ücretsiz ve açık kaynaklı ses mikseri. Bilgisayarın sesini aynı anda birden fazla kulaklığa verir, mikrofonu ve ek bir girişi karıştırır, istersen kaydeder.
 
-![Ses Masası](docs/ekran.png)
+![Ses Masası, açık görünüm](docs/ekran.png)
+
+![Ses Masası, koyu görünüm](docs/ekran-koyu.png)
 
 [English](#english)
 
@@ -13,10 +15,11 @@ Windows için Türkçe, ücretsiz ve açık kaynaklı ses mikseri. Bilgisayarın
 - **Tam denetim:** tek tıkla ana kulaklık dahil bütün çıkışlar mikserden geçer, kapatınca Windows eski haline döner
 - **Eşitle:** kulaklıkları kulağınla aynı ana getirirsin, ayar kulaklık başına hatırlanır
 - **Sahneler:** Oyun, Yayın, Gece ya da kendi düzenin, tek tıkla
-- **Yönlendirme:** her girişin hangi çıkışlara gideceğini tek tıkla seçersin
+- **Yönlendirme tablosu:** hangi sesin hangi kulaklığa gittiğini tek bakışta görür, tek tıkla değiştirirsin
+- **Açık ve koyu görünüm:** Windows'un temasına uyar, istersen Ayarlar'dan sabitlersin
 - **Giriş başına:** 3 bantlı EQ, gürültü kapısı, kompresör, denge, mono, solo, susturma
 - **Çıkış başına:** bas, tiz, 500 ms'ye kadar geciktirme, mono, susturma
-- **Kıs:** mikrofonda konuşurken bilgisayar sesini kendiliğinden kısar
+- **Konuşurken kıs:** mikrofonda konuşurken bilgisayar sesini kendiliğinden kısar
 - **Kayıt:** seçtiğin kanalları 24 bit WAV olarak `Müzik\Ses Masası` klasörüne yazar
 - Her çıkışta sınırlayıcı: ses patlamaz
 - Kulaklık çıkıp takılınca kendini toparlar, tepside çalışır, Windows ile başlayabilir
@@ -26,10 +29,10 @@ Kurulum ve internet bağlantısı gerektirmez. Tek dosyadır. Yalnızca Tam dene
 ## Başlangıç
 
 1. Sürümler (Releases) sayfasından `SesMasasi.exe` dosyasını indir ve aç. Program imzasız olduğu için Windows ilk açılışta uyarabilir: **Ek bilgi > Yine de çalıştır**.
-2. **A1** Windows'un ana çıkışıdır ve hazır gelir. **A2**, **A3** ve **A4** altından diğer kulaklıkları seç. Bilgisayar sesi hemen hepsine gider.
-3. Mikrofon kullanacaksan **Mikrofon** kanalından cihazını seç ve gideceği çıkışları yak.
+2. **A1** Windows'un ana çıkışıdır ve hazır gelir. **Kulaklık ekle** ile diğerlerini bağla. Bilgisayar sesi hemen hepsine gider.
+3. Mikrofon kullanacaksan **Mikrofon** satırına tıkla, sağdan cihazını seç ve tabloda gideceği kulaklıkları işaretle.
 
-Bir düğmenin üstüne gelince ne işe yaradığı altta yazar. Çift tık sıfırlar, Shift ince ayar yapar, fare tekeri de çalışır.
+Bir kaynağa ya da kulaklığa tıklayınca ayarları sağda açılır. Bir düğmenin üstüne gelince ne işe yaradığı sol altta yazar. Çift tık sıfırlar, Shift ince ayar yapar, fare tekeri de çalışır.
 
 ## Tam denetim
 
@@ -45,11 +48,11 @@ Ana çıkıştaki sesi normalde Windows kendisi çalar. Mikser o çıkışa EQ y
 
 ![Eşitle](docs/esitle.png)
 
-Bluetooth kulaklıklar geç çalar. **Eşitle**'ye bas, iki kulaklığı birer kulağına tut ve çift tık tek tık olana kadar kaydır. Hangisi erkense o bekletilir. İkiden çok kulaklıkta sırayla devam eder.
+Bluetooth kulaklıklar geç çalar. **Kulaklıkları eşitle**'ye bas, iki kulaklığı birer kulağına tut ve çift tık tek tık olana kadar kaydır. Hangisi erkense o bekletilir. İkiden çok kulaklıkta sırayla devam eder.
 
 ## Sahneler
 
-Sahne bütün düğmeleri, faderleri ve yolları saklar; cihazlara ve gecikmelere dokunmaz. Dosyaları `%APPDATA%\SesMasasi\sahneler` klasöründedir, kopyalayıp paylaşabilirsin.
+Sahneler üst çubukta sekme olarak durur, yanındaki üç noktadan kendi düzenini kaydedersin. Sahne bütün düğmeleri, faderleri ve yolları saklar; cihazlara ve gecikmelere dokunmaz. Dosyaları `%APPDATA%\SesMasasi\sahneler` klasöründedir, kopyalayıp paylaşabilirsin.
 
 ### Discord ya da OBS'e karışık ses göndermek
 
@@ -59,7 +62,7 @@ Boştaki bir çıkışa sanal kablo seç (ana çıkış olarak kullandığından
 
 | Durum | Çözüm |
 |---|---|
-| Bluetooth kulaklık geriden geliyor | **Eşitle**'yi kullan |
+| Bluetooth kulaklık geriden geliyor | **Kulaklıkları eşitle**'yi kullan |
 | Ses iki kez duyuluyor | Tam denetim açıkken Voicemeeter'ı kapat |
 | Bluetooth kulaklığın sesi boğuk | Onun mikrofonunu kullanma, ayrı bir mikrofon seç |
 | "Başka program kullanıyor" | O cihazı tek başına kullanan programı kapat |
@@ -81,14 +84,15 @@ for t in testler/*.cpp; do g++ -O2 -std=c++17 -Isrc $t -o test && ./test; done
 | `src/mixer.h` | Yönlendirme ve karıştırma |
 | `src/control.h` | Tam denetim, eşitleme ve sahne kuralları |
 | `src/engine.h` | WASAPI yakalama, çalma ve kayıt |
-| `src/app.h`, `src/main.cpp` | Ayarlar ve arayüz |
+| `src/app.h` | Ayarlar, cihazlar, Tam denetim |
+| `src/theme.h`, `src/main.cpp` | Görünüm ve arayüz |
 
 Windows 10 (1809) ve sonrası, 64 bit.
 
 ## English
 
-Ses Masası ("sound desk") is a free, open-source audio mixer for Windows with a Turkish interface. It plays PC audio on up to four headphones or speakers at once, mixes in a microphone and one extra input, and records to 24-bit WAV. Each input has a 3-band EQ, noise gate, compressor and per-output routing; each output has tone controls, delay and a limiter. Full control mode routes the main output through the mixer with one click (needs VB-CABLE or Voicemeeter installed) and restores the Windows default on exit. An align-by-ear screen syncs Bluetooth and wired headphones, and scenes recall whole mixes. It is a single portable file.
+Ses Masası ("sound desk") is a free, open-source audio mixer for Windows with a Turkish interface. It plays PC audio on up to four headphones or speakers at once, mixes in a microphone and one extra input, and records to 24-bit WAV. Each input has a 3-band EQ, noise gate, compressor and per-output routing; each output has tone controls, delay and a limiter. Full control mode routes the main output through the mixer with one click (needs VB-CABLE or Voicemeeter installed) and restores the Windows default on exit. An align-by-ear screen syncs Bluetooth and wired headphones, and scenes recall whole mixes. Light and dark themes follow Windows. It is a single portable file.
 
 ## Lisans
 
-[MIT](LICENSE). VB-CABLE, VB-Audio'nun ürünüdür ve bu projeye dahil değildir.
+[MIT](LICENSE). VB-CABLE, VB-Audio'nun ürünüdür ve bu projeye dahil değildir. Yazı tipi [Public Sans](https://github.com/uswds/public-sans), SIL Open Font License 1.1 (`src/yazi`).

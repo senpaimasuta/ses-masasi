@@ -52,7 +52,7 @@ public:
     Params P; Source src[STRIPS]; InputNode in[STRIPS] = {{src[MIC], false}, {src[AUX], false}, {src[PC], true}};
     OutputNode out[BUSES] = {{P, src, 0}, {P, src, 1}, {P, src, 2}, {P, src, 3}}; Recorder rec;
     std::vector<Device> outs, ins; S defOut, inId[STRIPS], busId[BUSES]; // inId[PC] boşsa Windows ana çıkışı izlenir
-    Com<IAudioEndpointVolume> vol[BUSES]; bool direct[BUSES] = {}; bool power = true, full = false, trayOnClose = true, hotkey = false, traySeen = false; int winW = 0, winH = 0;
+    Com<IAudioEndpointVolume> vol[BUSES]; bool direct[BUSES] = {}; bool power = true, full = false, trayOnClose = true, hotkey = false, traySeen = false; int winW = 0, winH = 0, theme = 0; // theme 0: Windows ile aynı, 1: açık, 2: koyu
     Com<IMMDeviceEnumerator> en; S scene; // son seçilen sahne
     DefaultGuard guard{guardOps()};      // tam denetim: full istek, guard.active() gerçek durum
 
@@ -222,6 +222,6 @@ private:
         mixIo(w, f); Ini n{w, f, S()};
         for (int i = 0; i < STRIPS; i++) { n.sec = L"giris" + std::to_wstring(i + 1); n.str(L"cihaz", inId[i]); }
         for (int b = 0; b < BUSES; b++) { n.sec = L"cikis" + std::to_wstring(b + 1); n.str(L"cihaz", busId[b]); n.num(L"gecikme", P.bus[b].delay, 0, 500); if (w && !busId[b].empty()) { n.sec = L"gecikme"; n.num(busId[b].c_str(), P.bus[b].delay, 0, 500); } }
-        n.sec = L"genel"; n.bit(L"motor", power); n.bit(L"tam", full); n.bit(L"tepsi", trayOnClose); n.bit(L"tepsi_goruldu", traySeen); n.bit(L"kisayol", hotkey); n.str(L"sahne", scene); n.whole(L"genislik", winW); n.whole(L"yukseklik", winH);
+        n.sec = L"genel"; n.bit(L"motor", power); n.bit(L"tam", full); n.bit(L"tepsi", trayOnClose); n.bit(L"tepsi_goruldu", traySeen); n.bit(L"kisayol", hotkey); n.str(L"sahne", scene); n.whole(L"gorunum", theme); n.whole(L"pencere_en", winW); n.whole(L"pencere_boy", winH); if (theme < 0 || theme > 2) theme = 0;
     }
 };

@@ -1,0 +1,1 @@
+Bu klasördeki yazı tipleri [Public Sans](https://github.com/uswds/public-sans) projesinden türetildi: yalnızca Latin harfleri bırakıldı ve aile adları değiştirildi. Lisans: SIL Open Font License 1.1 (`OFL.txt`).
