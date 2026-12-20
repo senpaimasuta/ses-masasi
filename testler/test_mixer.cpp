@@ -34,5 +34,16 @@ int main() {
     { Rig r(48000); r.sig = [](int i, double t) { return i == PC ? .5f * sn(1000, t) : 0; }; r.P.strip[PC].route[0] = true; r.run(1); double cut = r.tS + .5; r.feed = [=](double t) { return t < cut || t > cut + 1; }; auto o = r.run(4); double sil = 0, cur = 0, reps = 0; for (size_t i = 0; i < o.size(); i += 2) { if (fabsf(o[i]) < 1e-4f && fabsf(o[i + 1]) < 1e-4f) { cur++; sil = std::max(sil, cur); } else { if (cur > 480) reps++; cur = 0; } } check("Kaynak 1 sn kesilince tek ve temiz sessizlik (adet)", reps == 1, reps); check("  sessizlik suresi (sn)", sil / 48000 > .9 && sil / 48000 < 1.15, sil / 48000); }
     { auto hit = [](float ms) { Rig r(48000); r.P.strip[PC].route[0] = true; r.P.bus[0].delay = ms; r.sig = [](int i, double t) { return i == PC && t > 1 && t < 1.001 ? .5f : 0; }; auto o = r.run(2); for (size_t i = 0; i < o.size(); i += 2) if (fabsf(o[i]) > .2f) return i / 96.0; return 0.0; };
       double d = hit(150) - hit(0); check("150 ms geciktirme (ms)", fabs(d - 150) < .5, d); }
+    { // Takilmadan sonra eklenen gecikme geri inmeli, inis yeni takilmalar uretmemeli
+      Reader R(48000, 48000, 10); Ring g; double tS = 0, tD = .005; int owed = 0; std::vector<float> a(960 * 40, .1f), b(960);
+      auto run = [&](double sec, std::function<bool(double)> late) { for (double end = tD + sec; tD < end;) { if (tS <= tD) { owed++; if (!late(tS)) { g.write(a.data(), 480 * owed, (int64_t)(tS * 1e9)); owed = 0; } tS += .01; } else { R.process(g, b.data(), 480, 0, (int64_t)(tD * 1e9)); tD += .01; } } };
+      auto never = [](double) { return false; }; run(3, never); double base = R.lagMs; double t0 = tS;
+      run(6, [&](double t) { double k = fmod(t - t0, 2); return k > 1 && k < 1.09; }); run(5, never); double high = R.lagMs; check("Takilinca gecikme payi artar (ms)", high > base + 12, high - base);
+      run(120, never); check("Ses duzelince pay geri iner (fark ms)", fabs(R.lagMs - base) < 1.5, R.lagMs - base);
+      uint64_t u = R.underruns; run(3600, [](double t) { double k = fmod(t, 5); return k > 1 && k < 1.05; }); check("Surekli titreyen kaynakta 1 saatte takilma (adet)", R.underruns - u < 12, (double)(R.underruns - u)); }
+    { // Geciktir dugmesi hemen etki etmeli
+      Rig r(48000); r.P.strip[PC].route[0] = true; r.sig = [](int i, double t) { return i == PC && fmod(t, 1) < .001 ? .5f : 0; }; r.run(2);
+      auto when = [&] { double t0 = r.tD; auto o = r.run(1); for (size_t i = 0; i < o.size(); i += 2) if (fabsf(o[i]) > .2f) return fmod(t0 + i / 96000.0, 1) * 1000; return -1.0; }; double x = when(); r.P.bus[0].delay = 12; double y = when(); check("Calarken 12 ms geciktirme hemen islenir (ms)", fabs(y - x - 12) < .5, y - x);
+      r.P.bus[0].delay = 2; y = when(); check("Calarken gecikmeyi azaltma (ms)", fabs(y - x - 2) < .5, y - x); }
     printf(bad ? "\n%d test basarisiz\n" : "\nButun testler gecti\n", bad); return bad;
 }

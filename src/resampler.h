@@ -30,7 +30,7 @@ class Reader {
     std::vector<float> tab;
     double srcRate, dstRate, pos = 0, avgLag = 0;
     bool playing = false, started = false; // started: pos gecerli (kopma sonrasi geri sarmamak icin)
-    double baseMs = 40;
+    double baseMs = 40, floorMs = 40, cleanSec = 0, holdSec = 20, lastDelay = 0; bool eased = false; // takılma payı: artar, ses temiz kalınca yavaşça iner
     std::vector<float> tmp; float wrap[512];
     static double i0(double x) { double s = 1, t = 1; for (int k = 1; k < 40; k++) { t *= (x / (2 * k)) * (x / (2 * k)); s += t; } return s; }
     void build() {
@@ -66,15 +66,24 @@ class Reader {
             out[k * 2] = l; out[k * 2 + 1] = r; at += step;
         }
     }
+    void crossTo(const Ring& R, double np, double ratio, float* out, int n) { // eski yerden yeni yere bir blokta geçer
+        tmp.resize((size_t)n * 2); render(R, pos, ratio, tmp.data(), n); pos = np; render(R, pos, ratio, out, n);
+        for (int i = 0; i < n; i++) { float g = (i + 1.f) / n; out[i*2] = out[i*2]*g + tmp[i*2]*(1-g); out[i*2+1] = out[i*2+1]*g + tmp[i*2+1]*(1-g); }
+    }
 public:
     uint64_t underruns = 0, jumps = 0; double corr = 0, lagMs = 0;
-    Reader(double src, double dst, double chunkMs) : srcRate(src), dstRate(dst) { baseMs = std::max(40.0, chunkMs + 30.0); build(); }
+    Reader(double src, double dst, double chunkMs) : srcRate(src), dstRate(dst) { baseMs = floorMs = std::max(40.0, chunkMs + 30.0); build(); }
     void rest() { playing = started = false; } // kanal duyulmuyor: hesabı bırak, dönünce yumuşak başla
     // n kare stereo üretir; delayMs kullanıcının eklediği gecikme
     void process(const Ring& R, float* out, int n, double delayMs, int64_t now) {
         uint64_t w = R.w.load(std::memory_order_acquire);
         double el = (now - R.wTimeNs.load(std::memory_order_relaxed)) * 1e-9;
         double wEst = (double)w + std::min(std::max(el, 0.0), 0.012) * srcRate;
+        if (playing) {
+            cleanSec += n / dstRate;
+            if (baseMs > floorMs && cleanSec > holdSec) { baseMs = std::max(floorMs, baseMs - 0.5 * n / dstRate); eased = true; } // saniyede 0,5 ms: duyulmaz
+        }
+        double shift = (delayMs - lastDelay) * 1e-3 * srcRate; lastDelay = delayMs;
         double target = (baseMs + delayMs) * 1e-3 * srcRate + half, ratio = srcRate / dstRate;
         if (!playing) {
             if ((double)w < target + half) { memset(out, 0, sizeof(float) * 2 * n); return; }
@@ -86,12 +95,15 @@ public:
             int f = std::min(n, 240); for (int i = 0; i < f; i++) { out[i * 2] *= (float)i / f; out[i * 2 + 1] *= (float)i / f; }
             return;
         }
+        if (std::fabs(shift) > 0.5) { // kullanıcı gecikmeyi değiştirdi: saat düzeltmesini bekleme, yumuşak geçişle hemen kay
+            double np = pos - shift;
+            if (np > half && wEst - np < Ring::CAP - 8192 && std::max(np, pos) + n * ratio + half + 2 <= (double)w) { crossTo(R, np, ratio, out, n); avgLag += shift; return; }
+        }
         double lag = wEst - pos;
         if (lag > target + 0.06 * srcRate || lag < target - 0.025 * srcRate) {
             double np = wEst - target;
             if (np > half && np + n * ratio + half + 2 <= (double)w && pos + n * ratio + half + 2 <= (double)w && lag < Ring::CAP - 8192) {
-                tmp.resize((size_t)n * 2); render(R, pos, ratio, tmp.data(), n); pos = np; render(R, pos, ratio, out, n);
-                for (int i = 0; i < n; i++) { float g = (i + 1.f) / n; out[i*2] = out[i*2]*g + tmp[i*2]*(1-g); out[i*2+1] = out[i*2+1]*g + tmp[i*2+1]*(1-g); }
+                crossTo(R, np, ratio, out, n);
                 avgLag = target; corr = 0; jumps++; return;
             }
             if (lag >= Ring::CAP - 8192) { playing = false; memset(out, 0, sizeof(float) * 2 * n); return; }
@@ -105,6 +117,7 @@ public:
         can = std::max(0, can); render(R, pos, step, out, can); // veri bitti: yumuşak kapat, yeniden doldur
         int f = std::min(can, 240); for (int i = 0; i < f; i++) { float g = (float)i / f; int k = can - 1 - i; out[k*2] *= g; out[k*2+1] *= g; }
         memset(out + can * 2, 0, sizeof(float) * 2 * (n - can));
-        underruns++; baseMs = std::min(120.0, baseMs + 8); playing = false;
+        underruns++; baseMs = std::min(120.0, baseMs + 8); playing = false; cleanSec = 0;
+        if (eased) { holdSec = std::min(1800.0, holdSec * 3); eased = false; } // inince yine takıldı: bu cihaz paya ihtiyaç duyuyor, bir sonraki inişi geciktir
     }
 };
