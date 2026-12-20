@@ -21,6 +21,7 @@ jobs:
           path: build/SesMasasi.exe
       - name: Sürüm yayınla
         if: startsWith(github.ref, 'refs/tags/v')
-        run: gh release create "$GITHUB_REF_NAME" build/SesMasasi.exe --title "Ses Masası $GITHUB_REF_NAME" --generate-notes
+        run: | # sürüm GitHub'da elle açıldıysa programı ona ekler, yoksa yeni sürüm açar
+          gh release upload "$GITHUB_REF_NAME" build/SesMasasi.exe --clobber || gh release create "$GITHUB_REF_NAME" build/SesMasasi.exe --title "Ses Masası $GITHUB_REF_NAME" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
